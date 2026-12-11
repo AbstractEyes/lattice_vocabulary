@@ -71,3 +71,40 @@ Run 1 surfaced two concrete geometric failure modes that directly informed Run 2
 3. **Recommended v2 refinements**:
    - **Learnable Cantor-vs-linear gate per head** so short sequences keep shift-invariant Log-Prime RoPE while long sequences engage hierarchical Cantor–prime clustering.
    - **O(S · D_plane) unit-sphere directional transport** ($\sum_n \alpha_{mn}\hat{v}_n - \hat{v}_m$) to eliminate the 4D `[B, S, S, D_plane]` tensor and match standard attention speed.
+
+
+---
+
+## 4. Experiment 2 — Learnable Cantor Gate & $O(S \cdot D_{\text{plane}})$ Tangent Chordal Differential
+
+**Script**: `src/geovocab2/proofs/prime_caterpillar_v2_benchmark.py`
+
+### A. Sequence Scaling & Orthogonality Stress Test (`S = 64..512`, Fwd + Bwd)
+- Exact Riemannian tangent orthogonality: `max|<delta_tan, v_hat>| = 2.79e-08`.
+
+| SeqLen | `StdRoPE` | `v1 4D-Pairwise` | `v2 Tangent-Chordal` | `v2` Speedup vs `v1` | `v2` Pentachoron $V_4$ |
+|---:|---:|---:|---:|---:|---:|
+| `64` | 23.1 ms | 120.2 ms | **68.7 ms** | `1.75×` | 96.5% reg |
+| `128` | 36.6 ms | 2,482.5 ms | **102.3 ms** | **`24.26×`** | 96.5% reg |
+| `256` | 68.2 ms | 9,489.1 ms | **185.0 ms** | **`51.30×`** | 96.5% reg |
+| `512` | 156.5 ms | >2.1 GB (skip) | **647.2 ms** | **$O(S)$ win** | 96.5% reg |
+
+### B. Long-Context Distant-Anchor Retrieval (`S = 165` tokens, ~120 Distractor Tokens)
+- `StdRoPE_Long`: Clean `acc=25.0%`, `dir_sep=-0.246`, Noisy `dir_sep=-0.474`.
+- `Caterpillar_v2_Long`: Clean `acc=37.5%`, `dir_sep=-0.018` (`+0.228`), Noisy `dir_sep=-0.127` (`+0.347`), `V4 = 97% -> 94% -> 95% -> 94%`.
+
+---
+
+## 5. Experiment 3 — Full Unit-Sphere Chordal Differential ($2\sin(\theta/2)$) & Aleph Address Signaling
+
+**Script**: `src/geovocab2/proofs/prime_caterpillar_v3_aleph_benchmark.py`  
+**Aleph reference**: `AbstractPhil/alephlm-0` ($u_k = \cos(x, a_k)/\tau$, $w_k = \sinh(u_k) / \sum_j \cosh(u_j)$)
+
+- **Bit-exact Aleph null-path assertion at init**: `max|out(ON) - out(OFF)| = 0.0e+00` (PASSED).
+- **Short Suite (`S = 15`, frozen `ModernBERT-base`)**:
+  - `1_StdRoPE_Baseline` (629k): Clean `acc=50.0%`, `dir_sep=+0.176`; Noisy `acc=62.5%`, `dir_sep=+0.262`, `tok_fid=0.839/0.836`, `div=0.298`.
+  - `2_v2_Tangent_Static` ($\sin\theta$, 1.021M): Clean `acc=50.0%`, `dir_sep=+0.111`; Noisy `acc=50.0%`, `dir_sep=+0.275`, `tok_fid=0.844/0.839`, `div=0.289`.
+  - **`3_v3_FullChordal+DynGate`** ($2\sin(\theta/2)$, 1.023M): Clean `acc=50.0%`, **`dir_sep=+0.186`**; Noisy `acc=62.5%`, **`dir_sep=+0.356`** (`+0.094` above `StdRoPE`), `tok_fid=0.843/0.841`, **`div=0.300`**, `V4 = 95% -> 93% -> 93% -> 92%`. Self-organized upward Cantor gates from `g=0.4935` (short) to `g=0.2076` (long).
+  - **`4_v3_AlephSignaled`** (+540 params / +0.05%, 1.024M): Clean **`acc=62.5%`**, Noisy **`acc=62.5%`** (only model hitting 62.5% on both), anchor drift `0.710 rad`, `53.5%` inhibitory ($w_k < 0$), `V4 = 94% -> 93% -> 92% -> 87%`.
+- **Long Suite (`S = 165`, frozen `ModernBERT-base`)**:
+  - `3_v3_AlephSignaled_Long` beat `2_v3_FullChordal_Long` on both clean (`-0.036` vs `-0.067`) and noisy (`-0.096` vs `-0.211`) directional separation with `V4 = 97% -> 98% -> 98% -> 95%`.
