@@ -17,21 +17,38 @@ import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
-from transformers import CLIPTextModel, CLIPTokenizer, T5EncoderModel, T5Tokenizer
-from tqdm.auto import tqdm
-import wandb
 import os
 import json
 from pathlib import Path
-from typing import Optional, Dict, List, Tuple
+from typing import Optional, Dict, List, Tuple, Any
 from dataclasses import dataclass, asdict
-import requests
 import random
 from collections import Counter
 
+try:
+    from transformers import CLIPTextModel, CLIPTokenizer, T5EncoderModel, T5Tokenizer
+except ImportError:
+    CLIPTextModel = CLIPTokenizer = T5EncoderModel = T5Tokenizer = Any
+
+try:
+    from tqdm.auto import tqdm
+except ImportError:
+    def tqdm(iterable, *args, **kwargs):
+        return iterable
+
+try:
+    import wandb
+except ImportError:
+    wandb = None
+
+try:
+    import requests
+except ImportError:
+    requests = None
+
 from geovocab2.train.model.relational.cantor_relational import (
     create_cantor_relational,
-    CantorRelationalConfig
+    CantorRelationalConfig,
 )
 from geovocab2.train.losses.cantor import CantorRelationalVAELoss
 from geovocab2.data.prompt.symbolic_tree import SynthesisSystem
@@ -177,7 +194,11 @@ class CantorRelationalTrainer:
         if config.use_scheduler:
             self.scheduler = self._build_scheduler()
 
-        self.scaler = torch.amp.GradScaler('cuda') if config.mixed_precision else None
+        self.scaler = (
+            torch.amp.GradScaler('cuda')
+            if (config.mixed_precision and self.device.type == 'cuda')
+            else None
+        )
 
         self.global_step = 0
         self.epoch = 0
@@ -192,7 +213,7 @@ class CantorRelationalTrainer:
         self.used_prompts = []
         self.prompt_sources = []
 
-        if config.use_wandb:
+        if config.use_wandb and wandb is not None:
             wandb.init(
                 project=config.wandb_project,
                 entity=config.wandb_entity,
@@ -242,11 +263,16 @@ class CantorRelationalTrainer:
         """Load LAION flavors from clip-interrogator."""
         print("Loading LAION flavors...")
         try:
+            if requests is None:
+                raise ImportError("requests is not installed")
             r = requests.get(
                 "https://raw.githubusercontent.com/pharmapsychotic/clip-interrogator/main/clip_interrogator/data/flavors.txt",
                 timeout=30
             )
+            r.raise_for_status()
             flavors = [line.strip() for line in r.text.split('\n') if line.strip()]
+            if not flavors:
+                raise ValueError("Empty flavors response")
             print(f"✓ Loaded {len(flavors):,} LAION flavors")
             return flavors
         except Exception as e:
@@ -332,7 +358,7 @@ class CantorRelationalTrainer:
             batch_size=self.config.batch_size,
             shuffle=True,
             num_workers=self.config.num_workers,
-            pin_memory=True
+            pin_memory=(self.device.type == 'cuda')
         )
 
         return dataloader
@@ -406,13 +432,14 @@ class CantorRelationalTrainer:
                     epoch_metrics[k] = []
                 epoch_metrics[k].append(v)
 
-            pbar.set_postfix({
-                'loss': f"{metrics['total']:.4f}",
-                'recon': f"{metrics['reconstruction']:.4f}",
-                'kl': f"{metrics['kl_divergence']:.4f}"
-            })
+            if hasattr(pbar, 'set_postfix'):
+                pbar.set_postfix({
+                    'loss': f"{metrics['total']:.4f}",
+                    'recon': f"{metrics['reconstruction']:.4f}",
+                    'kl': f"{metrics['kl_divergence']:.4f}"
+                })
 
-            if self.config.use_wandb and self.global_step % self.config.log_every == 0:
+            if self.config.use_wandb and wandb is not None and self.global_step % self.config.log_every == 0:
                 wandb.log({
                     **{f'train/{k}': v for k, v in metrics.items()},
                     'train/lr': self.optimizer.param_groups[0]['lr'],
@@ -454,7 +481,7 @@ class CantorRelationalTrainer:
 
         print("\n✓ Training complete!")
 
-        if self.config.use_wandb:
+        if self.config.use_wandb and wandb is not None:
             wandb.finish()
 
     def save_checkpoint(self, best: bool = False):
@@ -505,7 +532,7 @@ class CantorRelationalTrainer:
 
     def load_checkpoint(self, path: str):
         """Load model from checkpoint."""
-        checkpoint = torch.load(path, map_location=self.device)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
 
         self.model.load_state_dict(checkpoint['model_state_dict'])
         self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])

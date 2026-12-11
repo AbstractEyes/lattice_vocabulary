@@ -10,16 +10,29 @@ Author: AbstractPhil + Claude Sonnet 4.5
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
-from datasets import Dataset as HFDataset
 from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field
 from pathlib import Path
 import json
 import time
 import numpy as np
-from tqdm import tqdm
 
-from diffusers import StableDiffusionPipeline
+try:
+    from datasets import Dataset as HFDataset
+except ImportError:
+    HFDataset = None
+
+try:
+    from tqdm import tqdm
+except ImportError:
+    def tqdm(iterable=None, *args, **kwargs):
+        return iterable
+
+try:
+    from diffusers import StableDiffusionPipeline
+except ImportError:
+    StableDiffusionPipeline = None
+
 from geovocab2.data.teacher.extract import (
     ModelExtractionBase,
     ExtractionSchema,
@@ -294,9 +307,13 @@ class SD15FeatureExtractor(ModelExtractionBase):
                 clip_embeddings = text_embeds.float().cpu()  # [B, 77, 768]
 
                 if self.config.clip_pooled:
-                    # Use the [EOS] token embedding (last token before padding)
-                    # Or could use mean pooling
-                    clip_pooled = text_embeds[:, -1, :].float().cpu()  # [B, 768]
+                    # Prefer CLIPTextModel.pooler_output; otherwise gather actual EOS token
+                    if hasattr(text_encoder_output, "pooler_output") and text_encoder_output.pooler_output is not None:
+                        clip_pooled = text_encoder_output.pooler_output.float().cpu()  # [B, 768]
+                    else:
+                        eos_idx = text_inputs.input_ids.argmax(dim=-1)
+                        batch_idx = torch.arange(text_embeds.shape[0], device=text_embeds.device)
+                        clip_pooled = text_embeds[batch_idx, eos_idx].float().cpu()  # [B, 768]
 
             # Create noisy latents
             latents = torch.randn(B, 4, 64, 64, device=self.device, dtype=torch.float16)
@@ -411,6 +428,8 @@ class SD15FeatureExtractor(ModelExtractionBase):
 
     def create_dataset(self) -> HFDataset:
         """Create HF Dataset from accumulated data."""
+        if HFDataset is None:
+            raise ImportError("datasets is required to build HFDataset.")
         if self.num_accumulated == 0:
             raise ValueError("No data accumulated!")
 
@@ -429,7 +448,7 @@ class SD15FeatureExtractor(ModelExtractionBase):
 
     def upload_accumulated(self, force: bool = False):
         """
-        Upload accumulated data to Hub.
+        Upload accumulated data as a uniquely named Parquet shard to Hub.
 
         Args:
             force: Force upload even if interval not reached
@@ -444,32 +463,52 @@ class SD15FeatureExtractor(ModelExtractionBase):
             print("⚠️  No hf_repo_id configured, skipping upload")
             return
 
+        shard_index = self.state.num_uploads
         print(f"\n{'='*70}")
-        print(f"📤 UPLOADING TO HUB")
+        print(f"📤 UPLOADING SHARD {shard_index:05d} TO HUB")
         print(f"{'='*70}")
         print(f"Samples in batch: {self.num_accumulated:,}")
         print(f"Total uploaded: {self.state.total_uploaded:,} → {self.state.total_uploaded + self.num_accumulated:,}")
 
+        dataset = None
         try:
+            from huggingface_hub import HfApi
+
             dataset = self.create_dataset()
 
             # Print dataset info
             print(f"Dataset columns: {dataset.column_names}")
             print(f"Dataset size: {len(dataset)} samples")
 
-            commit_msg = f"Add {self.num_accumulated:,} samples (total: {self.state.total_uploaded + self.num_accumulated:,})"
+            shard_path = self.checkpoint_dir / f"shard_{shard_index:05d}.parquet"
+            dataset.to_parquet(str(shard_path))
 
-            dataset.push_to_hub(
-                self.config.hf_repo_id,
-                private=self.config.private_repo,
-                commit_message=commit_msg
+            commit_msg = (
+                f"Add shard {shard_index:05d} ({self.num_accumulated:,} samples; "
+                f"total: {self.state.total_uploaded + self.num_accumulated:,})"
             )
+
+            api = HfApi()
+            api.create_repo(
+                repo_id=self.config.hf_repo_id,
+                repo_type="dataset",
+                private=self.config.private_repo,
+                exist_ok=True,
+            )
+            api.upload_file(
+                path_or_fileobj=str(shard_path),
+                path_in_repo=f"data/train-{shard_index:05d}.parquet",
+                repo_id=self.config.hf_repo_id,
+                repo_type="dataset",
+                commit_message=commit_msg,
+            )
+            shard_path.unlink(missing_ok=True)
 
             self.state.total_uploaded += self.num_accumulated
             self.state.num_uploads += 1
             self.state.last_upload_time = time.time()
 
-            print(f"✓ Uploaded successfully")
+            print(f"✓ Uploaded shard {shard_index:05d} successfully")
             print(f"  Repo: https://huggingface.co/datasets/{self.config.hf_repo_id}")
             print(f"{'='*70}\n")
 
@@ -478,17 +517,24 @@ class SD15FeatureExtractor(ModelExtractionBase):
 
         except Exception as e:
             print(f"❌ Upload failed: {e}")
-            backup_path = self.checkpoint_dir / f"backup_{self.state.total_extracted}.arrow"
-            dataset.save_to_disk(str(backup_path))
-            print(f"   Saved backup to: {backup_path}")
+            if dataset is not None:
+                backup_path = self.checkpoint_dir / f"backup_{self.state.total_extracted}.arrow"
+                dataset.save_to_disk(str(backup_path))
+                print(f"   Saved backup to: {backup_path}")
 
     def save_checkpoint(self):
         """Save extraction state."""
         path = self.checkpoint_dir / f"state_{self.state.total_extracted}.json"
         self.state.save(str(path))
 
-        # Keep only last 3 checkpoints
-        checkpoints = sorted(self.checkpoint_dir.glob("state_*.json"))
+        # Keep only last 3 checkpoints (sort numerically by sample count, not lexicographically)
+        def _ckpt_step(p: Path) -> int:
+            try:
+                return int(p.stem.split("_")[-1])
+            except ValueError:
+                return -1
+
+        checkpoints = sorted(self.checkpoint_dir.glob("state_*.json"), key=_ckpt_step)
         for old in checkpoints[:-3]:
             old.unlink()
 
@@ -524,6 +570,7 @@ class SD15FeatureExtractor(ModelExtractionBase):
 
         pbar = tqdm(desc="Extracting", unit="batch")
         batch_times = []
+        last_checkpoint_extracted = self.state.total_extracted
 
         for batch_idx, batch_data in enumerate(dataloader):
             # Check max samples
@@ -551,29 +598,33 @@ class SD15FeatureExtractor(ModelExtractionBase):
             batch_times.append(batch_time)
 
             # Update progress
-            pbar.update(1)
+            if hasattr(pbar, "update"):
+                pbar.update(1)
 
             if (batch_idx + 1) % self.config.log_interval == 0:
                 avg_time = np.mean(batch_times[-100:])
                 sps = B / avg_time
 
-                pbar.set_postfix({
-                    'extracted': f"{self.state.total_extracted:,}",
-                    'uploaded': f"{self.state.total_uploaded:,}",
-                    'sps': f"{sps:.1f}",
-                    'mem': f"{self._estimate_memory_mb():.0f}MB"
-                })
+                if hasattr(pbar, "set_postfix"):
+                    pbar.set_postfix({
+                        'extracted': f"{self.state.total_extracted:,}",
+                        'uploaded': f"{self.state.total_uploaded:,}",
+                        'sps': f"{sps:.1f}",
+                        'mem': f"{self._estimate_memory_mb():.0f}MB"
+                    })
 
             # Upload if needed
             if self.should_upload():
                 self.upload_accumulated()
 
-            # Checkpoint if needed
+            # Checkpoint whenever we cross a checkpoint_interval boundary
             if (self.config.checkpoint_interval > 0 and
-                self.state.total_extracted % self.config.checkpoint_interval == 0):
+                self.state.total_extracted - last_checkpoint_extracted >= self.config.checkpoint_interval):
                 self.save_checkpoint()
+                last_checkpoint_extracted = self.state.total_extracted
 
-        pbar.close()
+        if hasattr(pbar, "close"):
+            pbar.close()
 
         # Final upload
         self.upload_accumulated(force=True)

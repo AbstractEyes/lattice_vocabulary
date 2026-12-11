@@ -7,8 +7,8 @@ from dataclasses import replace
 from torch.nn.functional import cosine_similarity
 from typing import Optional, Dict, Any
 
-from data.trie import ArrowDataManager
-from defaults import UnifiedCrystalConfig, DimensionType, FormulaType, ContentType, NormType, EPS, Crystal
+from geovocab2.data.trie import ArrowDataManager
+from geovocab2.defaults import UnifiedCrystalConfig, DimensionType, FormulaType, ContentType, NormType, EPS, Crystal
 
 # ============================================================================
 # Crystal Factory

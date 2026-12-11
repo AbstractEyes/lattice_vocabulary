@@ -617,7 +617,7 @@ class FractalDavid(nn.Module):
                 cs = None
 
             if cs is not None:
-                cantor_scalars_dict[scale] = cs.detach()
+                cantor_scalars_dict[scale] = cs
 
             # Forward through geometric basin head
             compat, feats, components = head(features, crystals=crystals, cantor_scalar=cs)

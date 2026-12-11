@@ -184,13 +184,10 @@ class TrainEpoch(TrainBase):
             # Numpy doesn't use device
             self.device = None
 
-        # Checkpoint setup - must be provided in config
+        # Checkpoint setup - fall back to ./checkpoints/<name> if None
         checkpoint_dir = self._get_config_value('checkpoint_dir')
         if checkpoint_dir is None:
-            raise ValueError(
-                f"Config must provide checkpoint_dir. Got None. "
-                f"Set checkpoint_dir in config or use default in TrainEpochConfig."
-            )
+            checkpoint_dir = Path("./checkpoints") / self.name
         self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
@@ -423,23 +420,28 @@ class TrainEpoch(TrainBase):
         self.logger.info(f"Checkpoint dir: {self.checkpoint_dir}")
         self.logger.info(f"{'='*70}\n")
 
-        # Initialize components
-        self.model = self.get_model()
+        # Initialize components only if not already loaded (e.g., via load_checkpoint)
+        if self.model is None:
+            self.model = self.get_model()
         if self.framework == 'torch':
             self.model = self.model.to(self.device)
 
-        self.loss_fn = self.get_loss()
+        if self.loss_fn is None:
+            self.loss_fn = self.get_loss()
         if self.framework == 'torch' and hasattr(self.loss_fn, 'to'):
             self.loss_fn = self.loss_fn.to(self.device)
 
-        self.optimizer = self.get_optimizer(learning_rate, weight_decay)
-        self.scheduler = self.get_scheduler(self.optimizer)
+        if self.optimizer is None:
+            self.optimizer = self.get_optimizer(learning_rate, weight_decay)
+        if self.scheduler is None:
+            self.scheduler = self.get_scheduler(self.optimizer)
 
         # Get datasets
         train_loader, val_loader, _ = self.get_datasets()
 
-        # Training loop
-        for epoch in range(num_epochs):
+        # Training loop (continue from current_epoch when resuming)
+        start_epoch = self.current_epoch
+        for epoch in range(start_epoch, num_epochs):
             self.current_epoch = epoch
 
             # Train epoch
@@ -502,6 +504,20 @@ class TrainEpoch(TrainBase):
 
         return summary
 
+    def _move_batch_to_device(self, batch: Any) -> Any:
+        """Recursively move tensor batches to self.device for torch training."""
+        if self.framework != 'torch' or self.device is None:
+            return batch
+        if isinstance(batch, torch.Tensor):
+            return batch.to(self.device)
+        if isinstance(batch, dict):
+            return {k: self._move_batch_to_device(v) for k, v in batch.items()}
+        if isinstance(batch, tuple):
+            return tuple(self._move_batch_to_device(v) for v in batch)
+        if isinstance(batch, list):
+            return [self._move_batch_to_device(v) for v in batch]
+        return batch
+
     def _train_epoch(
         self,
         train_loader: DataLoader,
@@ -516,6 +532,7 @@ class TrainEpoch(TrainBase):
         num_batches = len(train_loader)
 
         for batch_idx, batch in enumerate(train_loader):
+            batch = self._move_batch_to_device(batch)
             # Forward and backward
             loss_dict = self.train_step(batch)
             loss = loss_dict['loss']
@@ -541,7 +558,7 @@ class TrainEpoch(TrainBase):
                     epoch_metrics[key] = 0.0
                 # Handle both torch tensors and numpy arrays
                 if self.framework == 'torch':
-                    epoch_metrics[key] += value.item()
+                    epoch_metrics[key] += value.item() if isinstance(value, torch.Tensor) else float(value)
                 else:
                     epoch_metrics[key] += float(value)
 
@@ -586,12 +603,13 @@ class TrainEpoch(TrainBase):
             val_metrics = {}
             with torch.no_grad():
                 for batch in val_loader:
+                    batch = self._move_batch_to_device(batch)
                     loss_dict = self.val_step(batch)
 
                     for key, value in loss_dict.items():
                         if key not in val_metrics:
                             val_metrics[key] = 0.0
-                        val_metrics[key] += value.item()
+                        val_metrics[key] += value.item() if isinstance(value, torch.Tensor) else float(value)
         else:
             # Numpy framework
             val_metrics = {}
@@ -632,12 +650,13 @@ class TrainEpoch(TrainBase):
             test_metrics = {}
             with torch.no_grad():
                 for batch in test_loader:
+                    batch = self._move_batch_to_device(batch)
                     loss_dict = self.test_step(batch)
 
                     for key, value in loss_dict.items():
                         if key not in test_metrics:
                             test_metrics[key] = 0.0
-                        test_metrics[key] += value.item()
+                        test_metrics[key] += value.item() if isinstance(value, torch.Tensor) else float(value)
         else:
             # Numpy framework
             test_metrics = {}
@@ -713,7 +732,7 @@ class TrainEpoch(TrainBase):
             checkpoint_path: Path to checkpoint file
         """
         if self.framework == 'torch':
-            checkpoint = torch.load(checkpoint_path, map_location=self.device)
+            checkpoint = torch.load(checkpoint_path, map_location=self.device, weights_only=True)
         else:
             # Numpy - use pickle
             import pickle
@@ -727,7 +746,12 @@ class TrainEpoch(TrainBase):
                 self.model = self.model.to(self.device)
 
         if self.optimizer is None:
-            self.optimizer = self.get_optimizer()
+            self.optimizer = self.get_optimizer(
+                self._get_config_value('learning_rate'),
+                self._get_config_value('weight_decay'),
+            )
+        if self.scheduler is None:
+            self.scheduler = self.get_scheduler(self.optimizer)
 
         # Load states
         if self.framework == 'torch':
@@ -739,7 +763,7 @@ class TrainEpoch(TrainBase):
             # Numpy - subclass must handle state loading
             pass
 
-        self.current_epoch = checkpoint["epoch"]
+        self.current_epoch = checkpoint["epoch"] + 1
         self.global_step = checkpoint["global_step"]
         self.train_history = checkpoint["train_history"]
         self.val_history = checkpoint["val_history"]

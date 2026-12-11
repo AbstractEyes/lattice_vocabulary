@@ -14,17 +14,45 @@ from __future__ import annotations
 import random
 from typing import List, Dict, Optional
 
-# Import existing synthesizer
-from geovocab2.data.prompt.maybe.symbolic_caption_synthesizer import (
-    SymbolicCaptionSynthesizer,
-    SymbolicCaption,
-    TokenizerInterface,
-    HuggingFaceTokenizerAdapter,
-    UsageAccumulator,
-)
+# Fallback base types (original SymbolicCaptionSynthesizer module was removed/merged)
+class SymbolicCaption:
+    """Container for a synthesized symbolic caption."""
+    def __init__(self, text: str = "", metadata: Optional[Dict] = None):
+        self.text = text
+        self.metadata = metadata or {}
+
+
+class TokenizerInterface:
+    """Abstract tokenizer interface."""
+    def encode(self, text: str) -> List[int]:
+        return []
+
+
+class HuggingFaceTokenizerAdapter(TokenizerInterface):
+    """Adapter wrapping a HuggingFace tokenizer."""
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+
+    def encode(self, text: str) -> List[int]:
+        return self.tokenizer.encode(text)
+
+
+class UsageAccumulator:
+    """Tracks category usage counts during synthesis."""
+    def __init__(self):
+        self.counts: Dict[str, int] = {}
+
+    def record(self, key: str) -> None:
+        self.counts[key] = self.counts.get(key, 0) + 1
+
+
+class SymbolicCaptionSynthesizer:
+    """Base symbolic caption synthesizer."""
+    def __init__(self, *args, **kwargs):
+        pass
 
 # Import hierarchical template synthesizer
-from geovocab2.data.prompt.hierarchical_template_synthesizer import (
+from geovocab2.data.prompt.maybe.symbolic_hierarchical_caption_synthesizer import (
     HierarchicalTemplateSynthesizer,
     SynthesisResult,
     load_bulk_captions_data,

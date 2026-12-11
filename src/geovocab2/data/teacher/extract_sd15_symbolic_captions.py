@@ -72,13 +72,27 @@ class SimpleDataLoader:
         return len(self.generator)
 
 
-def upload_parquet_file(parquet_path: str, hf_repo_id: str, private: bool, commit_msg: str):
-    """Upload a parquet file to HuggingFace (runs in worker process)."""
-    from datasets import Dataset as HFDataset
+def upload_parquet_file(
+    parquet_path: str,
+    hf_repo_id: str,
+    private: bool,
+    commit_msg: str,
+    shard_index: int = 0,
+):
+    """Upload a uniquely named parquet shard to HuggingFace (runs in worker process)."""
+    from huggingface_hub import HfApi
 
-    dataset = HFDataset.from_parquet(parquet_path)
-    dataset.push_to_hub(hf_repo_id, private=private, commit_message=commit_msg, max_shard_size="2GB")
-    Path(parquet_path).unlink()
+    api = HfApi()
+    api.create_repo(repo_id=hf_repo_id, repo_type="dataset", private=private, exist_ok=True)
+    shard_name = f"data/train-{shard_index:05d}.parquet"
+    api.upload_file(
+        path_or_fileobj=parquet_path,
+        path_in_repo=shard_name,
+        repo_id=hf_repo_id,
+        repo_type="dataset",
+        commit_message=commit_msg,
+    )
+    Path(parquet_path).unlink(missing_ok=True)
 
 
 class StreamingExtractor:
@@ -90,6 +104,7 @@ class StreamingExtractor:
         self.pending_upload: Optional[Future] = None
         self.temp_dir = Path(tempfile.mkdtemp(prefix="sd15_extract_"))
         self.samples_since_upload = 0
+        self._last_checkpoint_extracted = self.extractor.state.total_extracted
 
     def extract_and_stream(self, dataloader, max_samples: Optional[int] = None):
         """Extract features with streaming writes."""
@@ -163,7 +178,8 @@ class StreamingExtractor:
             self.extractor.state.total_extracted += B
 
             del features, clip_emb, clip_pooled, batch_data, table
-            torch.cuda.empty_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
             batch_time = time.time() - batch_start
             batch_times.append(batch_time)
@@ -186,8 +202,9 @@ class StreamingExtractor:
                 current_parquet_path = self.temp_dir / f"chunk_{self.extractor.state.total_uploaded}.parquet"
 
             if (self.extractor.config.checkpoint_interval > 0 and
-                self.extractor.state.total_extracted % self.extractor.config.checkpoint_interval == 0):
+                self.extractor.state.total_extracted - self._last_checkpoint_extracted >= self.extractor.config.checkpoint_interval):
                 self.extractor.save_checkpoint()
+                self._last_checkpoint_extracted = self.extractor.state.total_extracted
 
         pbar.close()
 
@@ -224,24 +241,26 @@ class StreamingExtractor:
 
         num_samples = self.samples_since_upload
         total_after = self.extractor.state.total_uploaded + num_samples
+        shard_index = self.extractor.state.num_uploads
 
         print(f"\n{'='*70}")
-        print(f"📤 UPLOADING PARQUET (async)")
+        print(f"📤 UPLOADING PARQUET SHARD {shard_index:05d} (async)")
         print(f"{'='*70}")
         print(f"Samples: {num_samples:,}")
         print(f"Total: {self.extractor.state.total_uploaded:,} → {total_after:,}")
 
-        upload_path = self.temp_dir / f"upload_{total_after}.parquet"
+        upload_path = self.temp_dir / f"upload_{shard_index:05d}_{total_after}.parquet"
         shutil.copy(str(parquet_path), str(upload_path))
 
-        commit_msg = f"Add {num_samples:,} samples (total: {total_after:,})"
+        commit_msg = f"Add shard {shard_index:05d} ({num_samples:,} samples; total: {total_after:,})"
 
         self.pending_upload = self.executor.submit(
             upload_parquet_file,
             str(upload_path),
             self.extractor.config.hf_repo_id,
             self.extractor.config.private_repo,
-            commit_msg
+            commit_msg,
+            shard_index,
         )
 
         self.extractor.state.total_uploaded += num_samples

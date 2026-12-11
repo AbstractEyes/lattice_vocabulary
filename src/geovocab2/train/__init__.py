@@ -11,16 +11,37 @@ fallback stub with a clear warning directing users to the new repo.
 import warnings
 import types
 
+_PROTECTED_ATTRS = frozenset({
+    "__name__",
+    "__doc__",
+    "__package__",
+    "__loader__",
+    "__spec__",
+    "__path__",
+    "__file__",
+    "__cached__",
+    "__builtins__",
+})
+
 try:
     # Try resolving actual geofractal package
     import geofractal as _gf
 
     # --- ALIAS MODE ACTIVE ---
-    # Mirror geofractal’s namespace into geovocab2.train
-    globals().update(_gf.__dict__)
+    # Mirror geofractal's public namespace into geovocab2.train while preserving
+    # geovocab2.train's own package metadata (__path__, __package__, __spec__, etc.)
+    # so `import geovocab2.train.<submodule>` continues to resolve cleanly.
+    for _k, _v in _gf.__dict__.items():
+        if _k not in _PROTECTED_ATTRS and not _k.startswith("__"):
+            globals()[_k] = _v
 
-    __all__ = getattr(
-        _gf, "__all__", [k for k in _gf.__dict__.keys() if not k.startswith("_")]
+    available = True
+    __all__ = list(
+        getattr(
+            _gf,
+            "__all__",
+            [k for k in _gf.__dict__.keys() if not k.startswith("_")],
+        )
     )
 
 except ImportError:
@@ -39,9 +60,6 @@ except ImportError:
         stacklevel=2,
     )
 
-    # Build a minimal stub module that raises on usage
-    stub = types.ModuleType("geovocab2.train")
-
     def _stub_error(*args, **kwargs):
         raise ModuleNotFoundError(
             "The `geovocab2.train` module is no longer part of geovocab2.\n"
@@ -49,18 +67,6 @@ except ImportError:
             "    pip install geofractal\n"
         )
 
-    # Provide minimal public API
-    stub.__dict__.update(
-        {
-            "__doc__": (
-                "Placeholder compatibility module. "
-                "Install geofractal to enable model access."
-            ),
-            "__all__": [],
-            "error": _stub_error,         # explicit entrypoint
-            "available": False,           # let downstream code detect state
-        }
-    )
-
-    # Expose stub as this module
-    globals().update(stub.__dict__)
+    error = _stub_error
+    available = False
+    __all__ = ["error", "available"]

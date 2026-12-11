@@ -244,19 +244,28 @@ class CantorRouteFactory(FactoryBase):
     def cantor_pair(x: np.ndarray, y: np.ndarray) -> np.ndarray:
         """Classic 2D Cantor pairing function."""
         s = x + y
+        if np.issubdtype(s.dtype, np.floating):
+            return 0.5 * s * (s + 1.0) + y
         return (s * (s + 1)) // 2 + y
 
     @staticmethod
     def cantor_pair_nd(coords: np.ndarray) -> np.ndarray:
-        """Recursive N-dimensional Cantor pairing."""
+        """Recursive N-dimensional Cantor pairing without int64 overflow for d > 2."""
         if coords.shape[-1] < 2:
             raise ValueError("Need at least 2 dimensions for Cantor pairing")
 
-        result = CantorRouteFactory.cantor_pair(coords[..., 0], coords[..., 1])
+        if coords.shape[-1] == 2:
+            return CantorRouteFactory.cantor_pair(
+                coords[..., 0].astype(np.int64, copy=False),
+                coords[..., 1].astype(np.int64, copy=False),
+            )
 
-        for i in range(2, coords.shape[-1]):
-            result = CantorRouteFactory.cantor_pair(result, coords[..., i])
-
+        # For d >= 3, recursive squaring overflows int64 quickly (at index 19 in 5D).
+        # Compute in float64 to preserve monotonicity and avoid signed integer wraparound.
+        c = coords.astype(np.float64, copy=False)
+        result = CantorRouteFactory.cantor_pair(c[..., 0], c[..., 1])
+        for i in range(2, c.shape[-1]):
+            result = CantorRouteFactory.cantor_pair(result, c[..., i])
         return result
 
     @staticmethod
@@ -281,61 +290,46 @@ class CantorRouteFactory(FactoryBase):
         alpha: float
     ) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Compute Devil's Staircase (smooth Cantor function) using NumPy.
-
-        This implements the Beatrix PE methodology:
-        - Multi-level ternary decomposition
-        - Softmax-smoothed bit extraction
-        - Accumulation via 1/2^k scaling
-
-        Args:
-            x: Input positions [0, 1]
-            levels: Number of hierarchical levels (k+1 for k-simplex)
-            tau: Smoothness temperature
-            base: Ternary base (default 3)
-            alpha: Middle-bin weight
-
-        Returns:
-            (cantor_measure, features) where features has shape (..., levels, 2)
+        Compute monotonic Devil's Staircase (Cantor-Lebesgue function) using NumPy.
+        Uses exact continuous middle-third-halting recursion for C(x) so C(x) is
+        monotonically non-decreasing on [0, 1] with exact plateaus, while also
+        emitting smooth per-level soft-digit features.
         """
-        # Ensure x in [0, 1]
-        x = np.clip(x, 1e-6, 1.0 - 1e-6)
+        x_raw = np.clip(np.asarray(x, dtype=np.float64), 0.0, 1.0)
+        x_feat = np.clip(x_raw, 1e-6, 1.0 - 1e-6)
 
         features = []
-        Cx = np.zeros_like(x, dtype=np.float64)
+        Cx = np.zeros_like(x_raw, dtype=np.float64)
+        u = x_raw.copy()
+        active = np.ones_like(x_raw, dtype=np.float64)
+        centers = np.array([0.5, 1.5, 2.5], dtype=np.float64)
 
         for k in range(1, levels + 1):
+            # Exact monotonic Cantor recursion on u in [0, 1]
+            t = 3.0 * u
+            in_mid = (t >= 1.0) & (t <= 2.0)
+            in_high = t > 2.0
+            Cx = Cx + active * (in_mid | in_high).astype(np.float64) * (0.5 ** k)
+            active = active * (~in_mid).astype(np.float64)
+            u = np.where(in_high, t - 2.0, np.where(in_mid, 0.0, t))
+
+            # Smooth soft-digit features at scale base^k
             scale = base ** k
-            y = (x * scale) % base  # Position within ternary cell
-
-            # Three ternary positions: left (0.5), middle (1.5), right (2.5)
-            centers = np.array([0.5, 1.5, 2.5], dtype=np.float64)
-
-            # Distances to centers
+            y = (x_feat * scale) % base
             d2 = (y[..., np.newaxis] - centers) ** 2
-
-            # Softmax with temperature
             logits = -d2 / (tau + 1e-8)
             exp_logits = np.exp(logits - logits.max(axis=-1, keepdims=True))
             p = exp_logits / exp_logits.sum(axis=-1, keepdims=True)
-
-            # Bit extraction: right bin + alpha * middle bin
             bit_k = p[..., 2] + alpha * p[..., 1]
 
-            # Accumulate into Cantor measure
-            Cx = Cx + bit_k * (0.5 ** k)
-
-            # PDF proxy from entropy (consciousness measure)
-            ent = -(p * np.clip(np.log(p), -100, 0)).sum(axis=-1)
+            ent = -(p * np.clip(np.log(np.clip(p, 1e-12, 1.0)), -100.0, 0.0)).sum(axis=-1)
             pdf_proxy = 1.1 - ent / np.log(3.0)
-
-            # Stack features [bit_k, pdf_proxy]
             features.append(np.stack([bit_k, pdf_proxy], axis=-1))
 
-        # Stack all levels: (..., levels, 2)
+        # Continuous linear interpolation across remaining un-halted sub-intervals
+        Cx = Cx + active * u * (0.5 ** levels)
         features = np.stack(features, axis=-2)
-
-        return Cx, features
+        return np.clip(Cx, 0.0, 1.0), features
 
     def devils_staircase_torch(
         self,
@@ -346,37 +340,45 @@ class CantorRouteFactory(FactoryBase):
         alpha: float
     ) -> Tuple["torch.Tensor", "torch.Tensor"]:
         """
-        Compute Devil's Staircase using PyTorch.
-
-        Equivalent to devils_staircase_numpy but with torch operations.
+        Compute monotonic Devil's Staircase using PyTorch.
+        Executes internally in float32 so fp16/bf16 inputs never underflow/NaN.
         """
-        # Ensure x in [0, 1]
-        x = torch.clamp(x, 1e-6, 1.0 - 1e-6)
+        orig_dtype = x.dtype
+        x_raw = torch.clamp(x.float(), 0.0, 1.0)
+        x_feat = torch.clamp(x_raw, 1e-6, 1.0 - 1e-6)
 
         features = []
-        Cx = torch.zeros_like(x, dtype=torch.float32)
+        Cx = torch.zeros_like(x_raw, dtype=torch.float32)
+        u = x_raw.clone()
+        active = torch.ones_like(x_raw, dtype=torch.float32)
+        centers = torch.tensor([0.5, 1.5, 2.5], device=x.device, dtype=torch.float32)
 
         for k in range(1, levels + 1):
+            # Exact monotonic Cantor recursion on u in [0, 1]
+            t = 3.0 * u
+            in_mid = (t >= 1.0) & (t <= 2.0)
+            in_high = t > 2.0
+            Cx = Cx + active * (in_mid | in_high).to(torch.float32) * (0.5 ** k)
+            active = active * (~in_mid).to(torch.float32)
+            u = torch.where(in_high, t - 2.0, torch.where(in_mid, torch.zeros_like(t), t))
+
+            # Smooth soft-digit features at scale base^k
             scale = base ** k
-            y = (x * scale) % base
-
-            centers = torch.tensor([0.5, 1.5, 2.5], device=x.device, dtype=x.dtype)
-
+            y = (x_feat * scale) % base
             d2 = (y.unsqueeze(-1) - centers) ** 2
             logits = -d2 / (tau + 1e-8)
             p = F.softmax(logits, dim=-1)
-
             bit_k = p[..., 2] + alpha * p[..., 1]
-            Cx = Cx + bit_k * (0.5 ** k)
 
-            ent = -(p * p.clamp_min(1e-8).log()).sum(dim=-1)
+            ent = -(p * p.clamp_min(1e-7).log()).sum(dim=-1)
             pdf_proxy = 1.1 - ent / math.log(3.0)
-
             features.append(torch.stack([bit_k, pdf_proxy], dim=-1))
 
+        # Continuous linear interpolation across remaining un-halted sub-intervals
+        Cx = Cx + active * u * (0.5 ** levels)
         features = torch.stack(features, dim=-2)
-
-        return Cx, features
+        Cx = torch.clamp(Cx, 0.0, 1.0)
+        return Cx.to(dtype=orig_dtype), features.to(dtype=orig_dtype)
 
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     # Fractal Functions (unchanged)
@@ -465,7 +467,12 @@ class CantorRouteFactory(FactoryBase):
         if self.scale != 1.0:
             coords = (coords * self.scale).astype(np.int64)
 
-        coords_for_cantor = coords[..., :self.dimensions]
+        # Pad coordinate dimensions if len(self.shape) < self.dimensions
+        if coords.shape[-1] < self.dimensions:
+            pad_width = [(0, 0)] * (coords.ndim - 1) + [(0, self.dimensions - coords.shape[-1])]
+            coords_for_cantor = np.pad(coords, pad_width, mode='constant', constant_values=0)
+        else:
+            coords_for_cantor = coords[..., :self.dimensions]
 
         # Route computation based on mode
         if self.mode == RouteMode.FINGERPRINT:
@@ -490,18 +497,44 @@ class CantorRouteFactory(FactoryBase):
             result = np.abs(flat[:, None] - flat[None, :])
             result = result / (result.max() + 1e-10)
 
+        elif self.mode in [RouteMode.STAIRCASE, RouteMode.STAIRCASE_FEATURES]:
+            total_elems = int(np.prod(self.shape))
+            positions = (np.arange(total_elems, dtype=np.float64) / max(1, total_elems - 1)).reshape(self.shape)
+            levels = self.simplex_config.staircase_levels
+            cantor_measure, features = self.devils_staircase_numpy(
+                positions,
+                levels=levels,
+                tau=self.staircase_tau,
+                base=self.staircase_base,
+                alpha=self.staircase_alpha,
+            )
+            if self.mode == RouteMode.STAIRCASE:
+                return cantor_measure.astype(dtype, copy=False)
+            return (
+                cantor_measure.astype(dtype, copy=False),
+                features.astype(dtype, copy=False),
+            )
+
         elif self.mode == RouteMode.MANDELBROT:
-            scaled_coords = coords[..., :2].astype(np.float64)
-            scaled_coords[..., 0] = (scaled_coords[..., 0] / self.shape[0]) * 3.0 - 2.0
-            scaled_coords[..., 1] = (scaled_coords[..., 1] / self.shape[1]) * 3.0 - 1.5
+            if coords.shape[-1] < 2:
+                scaled_coords = np.zeros((*self.shape, 2), dtype=np.float64)
+                scaled_coords[..., 0] = (coords[..., 0].astype(np.float64) / max(1, self.shape[0])) * 3.0 - 2.0
+            else:
+                scaled_coords = coords[..., :2].astype(np.float64)
+                scaled_coords[..., 0] = (scaled_coords[..., 0] / max(1, self.shape[0])) * 3.0 - 2.0
+                scaled_coords[..., 1] = (scaled_coords[..., 1] / max(1, self.shape[1])) * 3.0 - 1.5
 
             iterations = self.mandelbrot_escape_time(scaled_coords, self.max_iter)
             result = iterations.astype(np.float64) / self.max_iter
 
         elif self.mode == RouteMode.JULIA:
-            scaled_coords = coords[..., :2].astype(np.float64)
-            scaled_coords[..., 0] = (scaled_coords[..., 0] / self.shape[0]) * 4.0 - 2.0
-            scaled_coords[..., 1] = (scaled_coords[..., 1] / self.shape[1]) * 4.0 - 2.0
+            if coords.shape[-1] < 2:
+                scaled_coords = np.zeros((*self.shape, 2), dtype=np.float64)
+                scaled_coords[..., 0] = (coords[..., 0].astype(np.float64) / max(1, self.shape[0])) * 4.0 - 2.0
+            else:
+                scaled_coords = coords[..., :2].astype(np.float64)
+                scaled_coords[..., 0] = (scaled_coords[..., 0] / max(1, self.shape[0])) * 4.0 - 2.0
+                scaled_coords[..., 1] = (scaled_coords[..., 1] / max(1, self.shape[1])) * 4.0 - 2.0
 
             iterations = self.julia_escape_time(scaled_coords, self.julia_c, self.max_iter)
             result = iterations.astype(np.float64) / self.max_iter
@@ -608,58 +641,93 @@ class CantorRouteFactory(FactoryBase):
         if self.scale != 1.0:
             coords = (coords.float() * self.scale).long()
 
-        coords_for_cantor = coords[..., :self.dimensions]
+        if coords.shape[-1] < self.dimensions:
+            pad_zeros = torch.zeros(
+                (*coords.shape[:-1], self.dimensions - coords.shape[-1]),
+                dtype=coords.dtype,
+            )
+            coords_for_cantor = torch.cat([coords, pad_zeros], dim=-1)
+        else:
+            coords_for_cantor = coords[..., :self.dimensions]
 
         # Route computation
         if self.mode == RouteMode.FINGERPRINT:
-            result = self._cantor_pair_nd_torch(coords_for_cantor).float()
+            result = self._cantor_pair_nd_torch(coords_for_cantor).to(torch.float64)
 
         elif self.mode == RouteMode.NORMALIZED:
-            fingerprints = self._cantor_pair_nd_torch(coords_for_cantor).float()
+            fingerprints = self._cantor_pair_nd_torch(coords_for_cantor).to(torch.float64)
             result = (fingerprints - fingerprints.min()) / (fingerprints.max() - fingerprints.min() + 1e-10)
 
         elif self.mode == RouteMode.BINARY:
-            fingerprints = self._cantor_pair_nd_torch(coords_for_cantor).float()
+            fingerprints = self._cantor_pair_nd_torch(coords_for_cantor).to(torch.float64)
             normalized = (fingerprints - fingerprints.min()) / (fingerprints.max() - fingerprints.min() + 1e-10)
             result = (normalized > self.threshold).float()
 
         elif self.mode == RouteMode.ALPHA:
-            fingerprints = self._cantor_pair_nd_torch(coords_for_cantor).float()
+            fingerprints = self._cantor_pair_nd_torch(coords_for_cantor).to(torch.float64)
             result = (fingerprints - fingerprints.min()) / (fingerprints.max() - fingerprints.min() + 1e-10)
 
         elif self.mode == RouteMode.DISTANCE:
-            fingerprints = self._cantor_pair_nd_torch(coords_for_cantor).float()
+            fingerprints = self._cantor_pair_nd_torch(coords_for_cantor).to(torch.float64)
             flat = fingerprints.reshape(-1)
             result = torch.abs(flat.unsqueeze(1) - flat.unsqueeze(0))
             result = result / (result.max() + 1e-10)
 
+        elif self.mode in [RouteMode.STAIRCASE, RouteMode.STAIRCASE_FEATURES]:
+            total_elems = int(math.prod(self.shape))
+            positions = (
+                torch.arange(total_elems, device=dev, dtype=torch.float32) / max(1, total_elems - 1)
+            ).reshape(self.shape)
+            levels = self.simplex_config.staircase_levels
+            cantor_measure, features = self.devils_staircase_torch(
+                positions,
+                levels=levels,
+                tau=self.staircase_tau,
+                base=self.staircase_base,
+                alpha=self.staircase_alpha,
+            )
+            if self.mode == RouteMode.STAIRCASE:
+                return cantor_measure.to(device=dev, dtype=target_dtype)
+            return (
+                cantor_measure.to(device=dev, dtype=target_dtype),
+                features.to(device=dev, dtype=target_dtype),
+            )
+
         elif self.mode == RouteMode.MANDELBROT:
-            scaled_coords = coords[..., :2].float()
-            scaled_coords[..., 0] = (scaled_coords[..., 0] / self.shape[0]) * 3.0 - 2.0
-            scaled_coords[..., 1] = (scaled_coords[..., 1] / self.shape[1]) * 3.0 - 1.5
+            if coords.shape[-1] < 2:
+                scaled_coords = torch.zeros((*self.shape, 2), dtype=torch.float32)
+                scaled_coords[..., 0] = (coords[..., 0].float() / max(1, self.shape[0])) * 3.0 - 2.0
+            else:
+                scaled_coords = coords[..., :2].float()
+                scaled_coords[..., 0] = (scaled_coords[..., 0] / max(1, self.shape[0])) * 3.0 - 2.0
+                scaled_coords[..., 1] = (scaled_coords[..., 1] / max(1, self.shape[1])) * 3.0 - 1.5
 
             iterations = self._mandelbrot_escape_time_torch(scaled_coords, self.max_iter)
             result = iterations.float() / self.max_iter
 
         elif self.mode == RouteMode.JULIA:
-            scaled_coords = coords[..., :2].float()
-            scaled_coords[..., 0] = (scaled_coords[..., 0] / self.shape[0]) * 4.0 - 2.0
-            scaled_coords[..., 1] = (scaled_coords[..., 1] / self.shape[1]) * 4.0 - 2.0
+            if coords.shape[-1] < 2:
+                scaled_coords = torch.zeros((*self.shape, 2), dtype=torch.float32)
+                scaled_coords[..., 0] = (coords[..., 0].float() / max(1, self.shape[0])) * 4.0 - 2.0
+            else:
+                scaled_coords = coords[..., :2].float()
+                scaled_coords[..., 0] = (scaled_coords[..., 0] / max(1, self.shape[0])) * 4.0 - 2.0
+                scaled_coords[..., 1] = (scaled_coords[..., 1] / max(1, self.shape[1])) * 4.0 - 2.0
 
             iterations = self._julia_escape_time_torch(scaled_coords, self.julia_c, self.max_iter)
             result = iterations.float() / self.max_iter
 
         elif self.mode == RouteMode.HARMONIC:
-            fingerprints = self._cantor_pair_nd_torch(coords_for_cantor).float()
+            fingerprints = self._cantor_pair_nd_torch(coords_for_cantor).to(torch.float64)
             normalized = (fingerprints - fingerprints.min()) / (fingerprints.max() - fingerprints.min() + 1e-10)
-            result = self._quantize_harmonic_torch(normalized, harmonic)
+            result = self._quantize_harmonic_torch(normalized.float(), harmonic)
 
         else:
             raise ValueError(f"Unknown mode: {self.mode}")
 
         if self.harmonic_quantize and self.mode != RouteMode.DISTANCE:
             if result.ndim == len(self.shape):
-                result = self._quantize_harmonic_torch(result, harmonic)
+                result = self._quantize_harmonic_torch(result.float(), harmonic)
 
         return result.to(device=dev, dtype=target_dtype)
 
@@ -671,8 +739,8 @@ class CantorRouteFactory(FactoryBase):
         """Build Devil's Staircase for 1D sequence (PyTorch)."""
         seq_len = self.shape[0]
 
-        # Generate normalized positions [0, 1]
-        positions = torch.arange(seq_len, device=device, dtype=dtype)
+        # Generate normalized positions [0, 1] in float32 for precision
+        positions = torch.arange(seq_len, device=device, dtype=torch.float32)
         positions = positions / max(1, seq_len - 1)
 
         # Compute Devil's Staircase
@@ -708,7 +776,7 @@ class CantorRouteFactory(FactoryBase):
         else:
             coords_nd = coords_2d
 
-        fingerprints = self._cantor_pair_nd_torch(coords_nd).float()
+        fingerprints = self._cantor_pair_nd_torch(coords_nd).to(torch.float64)
         result = torch.abs(fingerprints.unsqueeze(1) - fingerprints.unsqueeze(0))
         result = result / (result.max() + 1e-10)
 
@@ -718,16 +786,20 @@ class CantorRouteFactory(FactoryBase):
     def _cantor_pair_torch(x: "torch.Tensor", y: "torch.Tensor") -> "torch.Tensor":
         """2D Cantor pairing for PyTorch."""
         s = x + y
+        if s.is_floating_point():
+            return 0.5 * s * (s + 1.0) + y
         return (s * (s + 1)) // 2 + y
 
     @staticmethod
     def _cantor_pair_nd_torch(coords: "torch.Tensor") -> "torch.Tensor":
-        """N-dimensional Cantor pairing for PyTorch."""
-        result = CantorRouteFactory._cantor_pair_torch(coords[..., 0], coords[..., 1])
+        """N-dimensional Cantor pairing for PyTorch without int64 overflow for d > 2."""
+        if coords.shape[-1] == 2:
+            return CantorRouteFactory._cantor_pair_torch(coords[..., 0].long(), coords[..., 1].long())
 
-        for i in range(2, coords.shape[-1]):
-            result = CantorRouteFactory._cantor_pair_torch(result, coords[..., i])
-
+        c = coords.to(torch.float64)
+        result = CantorRouteFactory._cantor_pair_torch(c[..., 0], c[..., 1])
+        for i in range(2, c.shape[-1]):
+            result = CantorRouteFactory._cantor_pair_torch(result, c[..., i])
         return result
 
     @staticmethod
@@ -825,7 +897,7 @@ class CantorRouteFactory(FactoryBase):
         else:
             if not torch.all(torch.isfinite(output)):
                 return False, "Contains NaN or Inf"
-            output_cpu = output.cpu().numpy()
+            output_cpu = output.detach().cpu().numpy()
 
         # Mode-specific validation
         if self.mode == RouteMode.FINGERPRINT:
@@ -842,9 +914,8 @@ class CantorRouteFactory(FactoryBase):
 
         elif self.mode == RouteMode.BINARY:
             unique_vals = np.unique(output_cpu)
-            if not np.allclose(unique_vals, [0.0, 1.0]) and len(unique_vals) <= 2:
-                if not (set(unique_vals) <= {0.0, 1.0}):
-                    return False, f"Binary mask contains non-binary values: {unique_vals}"
+            if not np.all(np.isclose(unique_vals, 0.0) | np.isclose(unique_vals, 1.0)):
+                return False, f"Binary mask contains non-binary values: {unique_vals}"
 
         return True, ""
 

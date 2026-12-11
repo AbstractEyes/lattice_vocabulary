@@ -3,13 +3,17 @@
 # Date: 10/23/2025
 # Author: AbstractPhil
 # Description: Base class for model extraction methodologies
-from datasets import Dataset
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, List, Any, Callable, Union, Literal
 from dataclasses import dataclass, field
 from enum import Enum
 import torch
 import torch.nn as nn
+
+try:
+    from datasets import Dataset
+except ImportError:
+    Dataset = Any
 
 
 class CaptureMode(Enum):
@@ -89,6 +93,7 @@ class CacheSchema:
 from geovocab2.train.config.config_base import BaseConfig
 
 
+@dataclass
 class ExtractionSchema(BaseConfig):
     """Configuration schema for model extraction"""
     name: str = "extraction_schema"

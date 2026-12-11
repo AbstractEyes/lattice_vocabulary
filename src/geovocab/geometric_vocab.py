@@ -28,21 +28,23 @@ class SpatialIndex:
         self.token_ids = np.array(token_ids)
         self.method = method
         self._index = None
+        self._vectors = np.asarray(vectors, dtype=np.float32)
 
         if method == "auto":
-            if FAISS_AVAILABLE and vectors.shape[0] > 1000:
+            if FAISS_AVAILABLE and self._vectors.shape[0] > 1000:
                 method = "faiss"
             elif SKLEARN_AVAILABLE:
                 method = "sklearn"
             else:
                 method = "linear"
 
-        self._build_index(vectors, method)
+        self._build_index(self._vectors, method)
 
     def _build_index(self, vectors: np.ndarray, method: str):
+        self._vectors = np.asarray(vectors, dtype=np.float32)
         if method == "faiss" and FAISS_AVAILABLE:
             # L1 distance approximation using L2 index with normalized vectors
-            vectors_l2 = vectors / (np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-8)
+            vectors_l2 = self._vectors / (np.linalg.norm(self._vectors, axis=1, keepdims=True) + 1e-8)
             self._index = faiss.IndexFlatIP(vectors_l2.shape[1])  # Inner product for normalized vectors
             self._index.add(vectors_l2.astype(np.float32))
             self.method = "faiss"
@@ -53,33 +55,35 @@ class SpatialIndex:
                 metric='manhattan',
                 algorithm='ball_tree',
                 n_jobs=-1
-            ).fit(vectors)
+            ).fit(self._vectors)
             self.method = "sklearn"
         else:
             # Fallback to linear search
-            self._vectors = vectors
             self.method = "linear"
 
     def search_radius(self, query_vector: np.ndarray, max_distance: float, max_results: int = 1000) -> Tuple[
         List[int], List[float]]:
         """Find all points within max_distance using L1 metric."""
+        query_vector = np.asarray(query_vector, dtype=np.float32)
         if self.method == "sklearn":
             indices = self._index.radius_neighbors([query_vector], radius=max_distance)[1][0]
+            if len(indices) == 0:
+                return [], []
+            distances = np.sum(np.abs(self._vectors[indices] - query_vector), axis=1)
             if len(indices) > max_results:
-                # Compute actual distances and take closest
-                distances = np.sum(np.abs(self._vectors[indices] - query_vector), axis=1)
                 top_k = np.argsort(distances)[:max_results]
                 indices = indices[top_k]
-            distances = np.sum(np.abs(self._vectors[indices] - query_vector), axis=1)
+                distances = distances[top_k]
             return self.token_ids[indices].tolist(), distances.tolist()
 
         elif self.method == "faiss":
             # Approximate search using cosine similarity
             query_l2 = query_vector / (np.linalg.norm(query_vector) + 1e-8)
-            similarities, indices = self._index.search(query_l2.reshape(1, -1).astype(np.float32), max_results)
+            k = min(max_results, len(self.token_ids))
+            similarities, indices = self._index.search(query_l2.reshape(1, -1).astype(np.float32), k)
             # Filter by converting similarity threshold to approximate distance
             threshold_sim = 1.0 - max_distance  # rough approximation
-            mask = similarities[0] >= threshold_sim
+            mask = (indices[0] >= 0) & (similarities[0] >= threshold_sim)
             return self.token_ids[indices[0][mask]].tolist(), (1.0 - similarities[0][mask]).tolist()
 
         else:  # linear
@@ -125,25 +129,26 @@ class GeometricVocab(ABC):
         self._pooled_cache.clear()
         self._spatial_index = None
         self._index_dirty = True
+        self._dense_dirty = True
 
 
     def _ensure_spatial_index(self):
-        """Build spatial index if needed."""
+        """Build spatial index over normalized pooled vectors if needed."""
         if self._spatial_index is None or self._index_dirty:
             if len(self._valid_token_ids) < 10:
                 return  # Too few tokens for indexing
 
-            pooled_vectors = []
+            indexed_vectors = []
             token_ids = []
             for tid in sorted(self._valid_token_ids):
-                pooled_vec = self._get_cached_pooled(tid)
-                if pooled_vec is not None:
-                    pooled_vectors.append(pooled_vec)
+                norm_vec = self._get_cached_normalized(tid)
+                if norm_vec is not None:
+                    indexed_vectors.append(norm_vec)
                     token_ids.append(tid)
 
-            if pooled_vectors:
+            if indexed_vectors:
                 self._spatial_index = SpatialIndex(
-                    np.array(pooled_vectors),
+                    np.array(indexed_vectors, dtype=np.float32),
                     token_ids,
                     method="auto"
                 )
@@ -155,20 +160,29 @@ class GeometricVocab(ABC):
             return self._pooled_cache[token_id]
 
         if token_id in self._id_to_vec:
-            X = self._id_to_vec[token_id]
-            pooled = X.mean(axis=0)
+            X = np.asarray(self._id_to_vec[token_id], dtype=np.float32)
+            if X.ndim == 1:
+                pooled = X
+            else:
+                pooled = X.mean(axis=0)
+                if np.linalg.norm(pooled) < 1e-6 and X.shape[0] > 0 and np.linalg.norm(X[0]) > 1e-6:
+                    # Mean-centered crystal without separate centroid: fall back to anchor vertex
+                    pooled = X[0]
             self._pooled_cache[token_id] = pooled
             return pooled
         return None
 
     def _get_cached_normalized(self, token_id: int) -> Optional[np.ndarray]:
-        """Get L1-normalized pooled vector with caching."""
+        """Get normalized pooled vector matching the active similarity mode."""
         if token_id in self._normalized_cache:
             return self._normalized_cache[token_id]
 
         pooled = self._get_cached_pooled(token_id)
         if pooled is not None:
-            normalized = pooled / (np.abs(pooled).sum() + 1e-8)
+            if self._similarity_mode == "cosine":
+                normalized = pooled / (np.linalg.norm(pooled) + 1e-9)
+            else:
+                normalized = pooled / (np.abs(pooled).sum() + 1e-8)
             self._normalized_cache[token_id] = normalized
             return normalized
         return None
@@ -374,8 +388,9 @@ class GeometricVocab(ABC):
         token_plain = str(config["data"]["token"])
         d = int(config["dim"])
 
-        c_uni = self._compose_unicode_center(token_plain, H, pool_type, d)
-        c_defs = self._compose_wordnet_center(config.get("additional_definitions", []), H, pool_type, d)
+        agg_type = "mean" if pool_type in ("combination", "wordnet") else pool_type
+        c_uni = self._compose_unicode_center(token_plain, H, agg_type, d)
+        c_defs = self._compose_wordnet_center(config.get("additional_definitions", []), H, agg_type, d)
 
         if pool_type == "combination":
             parts = [v for v in (c_uni, c_defs) if v is not None]
@@ -415,7 +430,7 @@ class GeometricVocab(ABC):
 
         stacked = np.stack(vecs, 0)
 
-        if pool_type in (None, "unicode", "mean"):
+        if pool_type in (None, "unicode", "mean", "combination", "wordnet"):
             c = stacked.mean(axis=0)
         elif pool_type == "abs":
             c = np.abs(stacked).mean(axis=0)
@@ -451,7 +466,7 @@ class GeometricVocab(ABC):
 
         stacked = np.stack(vecs, 0)
 
-        if pool_type in (None, "unicode", "mean"):
+        if pool_type in (None, "unicode", "mean", "combination", "wordnet"):
             c = stacked.mean(axis=0)
         elif pool_type == "abs":
             c = np.abs(stacked).mean(axis=0)

@@ -23,7 +23,10 @@ from typing import Dict, List, Optional, Tuple, Union
 from dataclasses import dataclass
 from pathlib import Path
 import json
-from safetensors.torch import save_file, load_file
+try:
+    from safetensors.torch import save_file, load_file
+except ImportError:
+    save_file = load_file = None
 
 # Assuming David imports (same as SD1.5 version)
 from geovocab2.train.model.core.david import (

@@ -186,17 +186,21 @@ class PentachoronStabilizer:
         was_dict = isinstance(vertices, dict)
         verts = PentachoronStabilizer.vertices_to_tensor(vertices)
 
-        # Compute geometric losses
+        # Compute geometric losses:
+        # For a real Euclidean 4-simplex (pentachoron), det(CM) = -2^4 (4!)^2 V^2 = -9216 V^2 < 0.
         cm_det = PentachoronStabilizer.cayley_menger_determinant(verts)
-        validity_loss = torch.abs(cm_det - cayley_target).mean()
+        target_mag = abs(float(cayley_target))
+        validity_loss = torch.abs((-cm_det) - target_mag).mean()
         regularity_loss = PentachoronStabilizer.enforce_regular_simplex(verts).mean()
 
         # Stabilize vertices
         verts_stable = PentachoronStabilizer.orthoplex_projection(verts)
 
-        # Compute Gram entropy
+        # Compute valid non-negative Shannon entropy over normalized |Gram| entries
         gram = PentachoronStabilizer.compute_gram_matrix(verts_stable)
-        gram_entropy = -torch.sum(gram * torch.log(torch.abs(gram) + 1e-8)) / (verts.shape[0] * 25)
+        gram_abs = torch.abs(gram).reshape(verts.shape[0], -1)
+        gram_prob = gram_abs / (gram_abs.sum(dim=-1, keepdim=True) + 1e-8)
+        gram_entropy = -(gram_prob * torch.log(gram_prob + 1e-8)).sum(dim=-1).mean()
 
         losses = {
             'validity': validity_loss,

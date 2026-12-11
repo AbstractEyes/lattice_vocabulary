@@ -787,13 +787,10 @@ class MultiModalVAE(nn.Module):
         Returns:
             z: Sampled latent [batch, seq, latent_dim]
         """
-        std = torch.exp(0.5 * logvar)
+        logvar_clamped = torch.clamp(logvar, min=-20.0, max=20.0)
+        std = torch.exp(0.5 * logvar_clamped)
 
-        # Create generator if seed is set but no generator provided
-        if generator is None and self.seed is not None:
-            generator = torch.Generator(device=mu.device).manual_seed(self.seed)
-
-        # Sample epsilon
+        # Sample epsilon (do not re-seed with a fixed seed on every step)
         if generator is not None:
             eps = torch.randn(mu.shape, generator=generator, device=mu.device, dtype=mu.dtype)
         else:
@@ -908,6 +905,7 @@ class MultiModalVAELoss(nn.Module):
             reconstructions: Dict[str, torch.Tensor],
             mu: torch.Tensor,
             logvar: torch.Tensor,
+            projected_recons: Optional[Dict[str, torch.Tensor]] = None,
             return_components: bool = False
     ) -> Tuple[torch.Tensor, Optional[Dict[str, torch.Tensor]]]:
         """Compute total loss with proper cross-modal handling."""
@@ -927,6 +925,8 @@ class MultiModalVAELoss(nn.Module):
                 input_norm = F.normalize(input_flat, dim=-1)
                 cos_sim = (recon_norm * input_norm).sum(dim=-1)
                 recon_loss = (1 - cos_sim).mean()
+            else:
+                raise ValueError(f"Unknown recon_type: {self.recon_type}")
 
             weight = self.modality_weights.get(name, 1.0)
             weighted_loss = recon_loss * weight
@@ -935,28 +935,39 @@ class MultiModalVAELoss(nn.Module):
             recon_losses.append(weighted_loss)
             total_weight += weight
 
-        total_recon = sum(recon_losses) / total_weight
+        total_recon = sum(recon_losses) / max(total_weight, 1e-8)
 
-        # 2. KL divergence
-        kl_loss = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp())
+        # 2. KL divergence (with safe logvar clamping)
+        logvar_clamped = torch.clamp(logvar, min=-20.0, max=20.0)
+        kl_loss = -0.5 * torch.sum(1 + logvar_clamped - mu.pow(2) - logvar_clamped.exp())
         kl_loss = kl_loss / (mu.shape[0] * mu.shape[1] * mu.shape[2])
         losses['kl'] = kl_loss
 
         # 3. Cross-modal consistency - PROJECT TO COMMON SPACE FIRST!
-        if len(reconstructions) > 1 and self.cross_modal_projections is not None:
+        if projected_recons is not None and len(projected_recons) > 1:
+            proj_list = [F.normalize(p, dim=-1) for p in projected_recons.values()]
+            cross_modal_losses = []
+            for i in range(len(proj_list)):
+                for j in range(i + 1, len(proj_list)):
+                    min_len = min(proj_list[i].shape[1], proj_list[j].shape[1])
+                    cm_loss = F.mse_loss(proj_list[i][:, :min_len, :], proj_list[j][:, :min_len, :])
+                    cross_modal_losses.append(cm_loss)
+            cross_modal = sum(cross_modal_losses) / len(cross_modal_losses)
+            losses['cross_modal'] = cross_modal
+        elif len(reconstructions) > 1 and self.cross_modal_projections is not None:
             # Project all reconstructions to common dimension
-            projected_recons = []
+            proj_list = []
             for name in reconstructions.keys():
                 proj = self.cross_modal_projections[name](reconstructions[name])
                 proj = F.normalize(proj, dim=-1)  # Normalize for stability
-                projected_recons.append(proj)
+                proj_list.append(proj)
 
             # Now compare in common space
             cross_modal_losses = []
-            for i in range(len(projected_recons)):
-                for j in range(i + 1, len(projected_recons)):
+            for i in range(len(proj_list)):
+                for j in range(i + 1, len(proj_list)):
                     # Compare in common space - now same dimension!
-                    cm_loss = F.mse_loss(projected_recons[i], projected_recons[j])
+                    cm_loss = F.mse_loss(proj_list[i], proj_list[j])
                     cross_modal_losses.append(cm_loss)
 
             cross_modal = sum(cross_modal_losses) / len(cross_modal_losses)

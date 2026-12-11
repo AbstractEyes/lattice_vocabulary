@@ -2,58 +2,88 @@
 # VAE LYRA + SD1.5 INFERENCE - GEOMETRIC EMBEDDING TRANSFORMATION
 # ============================================================================
 
+from pathlib import Path
 import torch
-from diffusers import StableDiffusionPipeline, DDIMScheduler
-from transformers import T5EncoderModel, T5Tokenizer
-from geovocab2.train.trainers.vae.lyra import load_lyra_from_hub
-import matplotlib.pyplot as plt
-from tqdm.auto import tqdm
-from PIL import Image
 import numpy as np
+
+try:
+    from diffusers import StableDiffusionPipeline, DDIMScheduler
+except ImportError:
+    StableDiffusionPipeline = DDIMScheduler = None
+
+try:
+    from transformers import T5EncoderModel, T5Tokenizer
+except ImportError:
+    T5EncoderModel = T5Tokenizer = None
+
+try:
+    import matplotlib.pyplot as plt
+except ImportError:
+    plt = None
+
+try:
+    from tqdm.auto import tqdm
+except ImportError:
+    def tqdm(x, *args, **kwargs):
+        return x
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
+from geovocab2.train.trainers.vae.lyra import load_lyra_from_hub
 
 # ----- CONFIGURATION -----
 HF_REPO = "AbstractPhil/vae-lyra"
-DEVICE = 'cuda'
-DTYPE = torch.float16
+DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
+DTYPE = torch.float16 if DEVICE == 'cuda' else torch.float32
 
-# ----- LOAD PIPELINE COMPONENTS -----
-print("🎨 Loading SD1.5 components...")
-pipe = StableDiffusionPipeline.from_pretrained(
-    "runwayml/stable-diffusion-v1-5",
-    torch_dtype=DTYPE,
-    safety_checker=None
-).to(DEVICE)
+pipe = vae = unet = scheduler = text_encoder = tokenizer = None
+lyra_model = t5_tokenizer = t5_model = None
 
-# Extract components
-vae = pipe.vae
-unet = pipe.unet
-scheduler = DDIMScheduler.from_pretrained(
-    "runwayml/stable-diffusion-v1-5",
-    subfolder="scheduler"
-)
-text_encoder = pipe.text_encoder
-tokenizer = pipe.tokenizer
 
-print("✓ SD1.5 loaded")
+def initialize_pipeline(
+    hf_repo: str = HF_REPO,
+    device: str = DEVICE,
+    dtype: torch.dtype = DTYPE,
+):
+    """Lazily load SD1.5, VAE Lyra, and T5 models when inference is invoked."""
+    global pipe, vae, unet, scheduler, text_encoder, tokenizer
+    global lyra_model, t5_tokenizer, t5_model, DEVICE, DTYPE
 
-# ----- LOAD VAE LYRA -----
-print(f"\n🎵 Loading VAE Lyra from HuggingFace...")
-try:
-    lyra_model = load_lyra_from_hub(repo_id=HF_REPO, device=DEVICE)
-    lyra_model.eval().half()
-    print("✓ VAE Lyra loaded from Hub")
-except Exception as e:
-    print(f"⚠️  Could not load from Hub: {e}")
-    print("   Please ensure model exists at:", HF_REPO)
-    raise
+    if StableDiffusionPipeline is None or T5EncoderModel is None:
+        raise ImportError("diffusers and transformers are required for lyra_inference")
 
-# ----- LOAD T5 -----
-print("\n📝 Loading T5-base...")
-t5_tokenizer = T5Tokenizer.from_pretrained("t5-base")
-t5_model = T5EncoderModel.from_pretrained("t5-base").to(DEVICE).eval().half()
+    DEVICE = device
+    DTYPE = dtype
 
-print("✓ T5 loaded")
-print("\n✨ Setup complete!\n")
+    pipe = StableDiffusionPipeline.from_pretrained(
+        "runwayml/stable-diffusion-v1-5",
+        torch_dtype=DTYPE,
+        safety_checker=None
+    ).to(DEVICE)
+
+    vae = pipe.vae
+    unet = pipe.unet
+    scheduler = DDIMScheduler.from_pretrained(
+        "runwayml/stable-diffusion-v1-5",
+        subfolder="scheduler"
+    )
+    text_encoder = pipe.text_encoder
+    tokenizer = pipe.tokenizer
+
+    lyra_model = load_lyra_from_hub(repo_id=hf_repo, device=DEVICE)
+    lyra_model.eval()
+    if DTYPE == torch.float16:
+        lyra_model.half()
+
+    t5_tokenizer = T5Tokenizer.from_pretrained("t5-base")
+    t5_model = T5EncoderModel.from_pretrained("t5-base").to(DEVICE).eval()
+    if DTYPE == torch.float16:
+        t5_model.half()
+
+    return pipe, lyra_model, t5_model
 
 
 # ----- ENCODING FUNCTIONS -----

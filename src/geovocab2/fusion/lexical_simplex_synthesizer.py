@@ -189,7 +189,7 @@ class LexicalSimplexSynthesizer(CompositionBase):
 
         # Stage 12: Apply validation formulas
         for formula in self.validation_formulas:
-            formula_result = self._apply_formula_to_simplex(formula, X)
+            formula_result = self._evaluate_validation_formula(formula, X)
             if isinstance(formula_result, dict):
                 validation_results.update(formula_result)
 
@@ -379,6 +379,33 @@ class LexicalSimplexSynthesizer(CompositionBase):
             pass
 
         return simplex
+
+    def _evaluate_validation_formula(
+        self,
+        formula: FormulaBase,
+        simplex: np.ndarray
+    ) -> Dict[str, Any]:
+        """Evaluate a validation formula and return its metric dict."""
+        if not HAS_TORCH:
+            return {}
+
+        simplex_torch = torch.from_numpy(simplex).unsqueeze(0)
+        try:
+            result = formula.forward(simplex_torch)
+            if isinstance(result, dict):
+                out: Dict[str, Any] = {}
+                for k, v in result.items():
+                    if isinstance(v, torch.Tensor):
+                        out[k] = v.detach().item() if v.numel() == 1 else v.detach().cpu().numpy()
+                    else:
+                        out[k] = v
+                return out
+            elif isinstance(result, torch.Tensor):
+                val = result.detach().item() if result.numel() == 1 else result.detach().cpu().numpy()
+                return {getattr(formula, "name", type(formula).__name__): val}
+        except Exception as e:
+            return {f"{getattr(formula, 'name', type(formula).__name__)}_error": str(e)}
+        return {}
 
     def _validate_simplex(self, simplex: np.ndarray) -> Dict[str, Any]:
         """Validate simplex using Cayley-Menger formula."""

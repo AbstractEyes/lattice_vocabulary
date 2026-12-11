@@ -617,16 +617,16 @@ class CayleyChaosLoss(nn.Module):
         self.gram_weight = gram_weight
         self.use_sqrt_volume = use_sqrt_volume
 
-        # Cache for upper triangular indices (edge pairs)
-        self.register_buffer('_triu_i', None)
-        self.register_buffer('_triu_j', None)
+        # Cache for upper triangular indices (edge pairs, non-persistent)
+        indices = torch.triu_indices(5, 5, offset=1)
+        self.register_buffer('_triu_i', indices[0], persistent=False)
+        self.register_buffer('_triu_j', indices[1], persistent=False)
 
     def _get_triu_indices(self, device: torch.device):
         """Get cached upper triangular indices for 5x5 matrix."""
-        if self._triu_i is None or self._triu_i.device != device:
-            indices = torch.triu_indices(5, 5, offset=1, device=device)
-            self._triu_i = indices[0]
-            self._triu_j = indices[1]
+        if self._triu_i.device != device:
+            self._triu_i = self._triu_i.to(device)
+            self._triu_j = self._triu_j.to(device)
         return self._triu_i, self._triu_j
 
     def compute_cayley_menger_volume(self, X: torch.Tensor) -> torch.Tensor:
@@ -720,18 +720,14 @@ class CayleyChaosLoss(nn.Module):
         Returns:
             gram_penalty: [B] - penalty for poor conditioning
         """
-        # Center the vertices (zero mean)
-        centered = X - X.mean(dim=1, keepdim=True)  # [B, 5, D]
+        # 4x4 edge Gram matrix (5x5 centered Gram has rank <= 4 => det == 0 identically)
+        edges = X[:, 1:, :] - X[:, 0:1, :]
+        gram = torch.bmm(edges, edges.transpose(1, 2))  # [B, 4, 4]
 
-        # Compute Gram matrix: G = X X^T
-        gram = torch.bmm(centered, centered.transpose(1, 2))  # [B, 5, 5]
-
-        # Trace and determinant
         gram_trace = torch.diagonal(gram, dim1=1, dim2=2).sum(dim=1)  # [B]
-        gram_det = torch.linalg.det(gram)  # [B]
+        gram_det = torch.linalg.det(gram).clamp(min=0.0)  # [B]
 
-        # Condition number proxy
-        condition = gram_det / gram_trace.clamp(min=1e-6)
+        condition = gram_det / (gram_trace / 4.0).clamp(min=1e-6).pow(4)
 
         # Penalize poor conditioning (want condition close to 1)
         gram_penalty = F.relu(1.0 - condition)

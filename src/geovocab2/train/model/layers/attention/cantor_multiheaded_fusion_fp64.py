@@ -488,28 +488,24 @@ class CantorMultiheadFusion(nn.Module):
             x_anchor: torch.Tensor,
             x_gathered: torch.Tensor,
             routes: torch.Tensor,
-            beatrix_features: Optional[torch.Tensor] = None
+            beatrix_features: Optional[torch.Tensor] = None,
+            mask_gathered: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Compute fusion weights with proper dtype handling."""
+        """Compute fusion weights with proper dtype handling and masking."""
         batch, heads, seq, k, head_dim = x_gathered.shape
         device = x_anchor.device
 
         if self.config.fusion_mode == "weighted":
-            # Use pre-cached distance matrix (already in runtime dtype)
             distance_matrix = self._get_cached_distances(seq, device)
-
-            weights = torch.zeros(seq, k, device=device, dtype=self.config.dtype)
-            for i in range(seq):
-                weights[i] = distance_matrix[i, routes[i]]
-
-            # Use buffered epsilon for stability
-            weights = 1.0 / (weights + self.eps_buffer)
+            row_idx = torch.arange(seq, device=device).unsqueeze(1).expand(seq, k)
+            dists = distance_matrix[row_idx, routes].float()
+            weights = -dists / max(float(getattr(self.config, "beatrix_tau", 0.25)), 1e-4)
             weights = weights.unsqueeze(0).unsqueeze(0).expand(batch, heads, -1, -1)
 
         elif self.config.fusion_mode == "learned":
             x_anchor_expanded = x_anchor.unsqueeze(3).expand(-1, -1, -1, k, -1)
             combined = torch.cat([x_anchor_expanded, x_gathered], dim=-1)
-            weights = self.fusion_weight_net(combined).squeeze(-1)
+            weights = self.fusion_weight_net(combined).squeeze(-1).float()
 
         elif self.config.fusion_mode == "consciousness":
             x_anchor_expanded = x_anchor.unsqueeze(3).expand(-1, -1, -1, k, -1)
@@ -526,31 +522,36 @@ class CantorMultiheadFusion(nn.Module):
                 beatrix_expanded
             ], dim=-1)
 
-            weights = self.fusion_weight_net(combined).squeeze(-1)
+            weights = self.fusion_weight_net(combined).squeeze(-1).float()
 
         elif self.config.fusion_mode == "mean":
-            weights = torch.ones(batch, heads, seq, k, device=device, dtype=self.config.dtype)
+            weights = torch.zeros(batch, heads, seq, k, device=device, dtype=torch.float32)
 
         elif self.config.fusion_mode == "max":
-            weights = torch.ones(batch, heads, seq, k, device=device, dtype=self.config.dtype)
+            weights = torch.ones(batch, heads, seq, k, device=device, dtype=torch.float32)
 
         else:
             raise ValueError(f"Unknown fusion_mode: {self.config.fusion_mode}")
 
-        # Apply consciousness weighting if enabled
         if self.config.use_consciousness_weighting and beatrix_features is not None:
-            consciousness = beatrix_features[..., 1].mean(dim=-1)
+            consciousness = beatrix_features[..., 1].mean(dim=-1).float()
             consciousness_gathered = consciousness[routes]
             consciousness_gathered = consciousness_gathered.unsqueeze(0).unsqueeze(0).expand(
                 batch, heads, -1, -1
             )
-            weights = weights * (1.0 + consciousness_gathered)
+            weights = weights + consciousness_gathered
 
-        # Normalize
+        if mask_gathered is not None and self.config.fusion_mode != "max":
+            valid_mask = mask_gathered.bool()
+            weights = weights.masked_fill(~valid_mask, float('-inf'))
+            all_masked = ~valid_mask.any(dim=-1, keepdim=True)
+            if all_masked.any():
+                weights = torch.where(all_masked, torch.zeros_like(weights), weights)
+
         if self.config.normalize_weights and self.config.fusion_mode != "max":
             weights = F.softmax(weights, dim=-1)
 
-        return weights
+        return weights.to(dtype=x_anchor.dtype)
 
     def _apply_fusion(
             self,
@@ -632,6 +633,7 @@ class CantorMultiheadFusion(nn.Module):
             x_gathered = x[batch_idx, head_idx, routes_bc, :]
 
         # Apply mask if provided
+        mask_gathered = None
         if mask is not None:
             mask_gathered = torch.gather(
                 mask.unsqueeze(1).expand(-1, seq_len, -1),
@@ -643,7 +645,9 @@ class CantorMultiheadFusion(nn.Module):
             x_gathered = x_gathered * mask_expanded
 
         # Compute fusion weights
-        weights = self._compute_fusion_weights(x, x_gathered, routes, beatrix_features)
+        weights = self._compute_fusion_weights(
+            x, x_gathered, routes, beatrix_features, mask_gathered=mask_gathered
+        )
         weights = self.fusion_dropout(weights)
 
         # Perform fusion

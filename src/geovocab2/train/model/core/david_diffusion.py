@@ -311,8 +311,9 @@ class DavidBlockCompanion(nn.Module):
         """
         losses = {}
 
-        # Get teacher vector for comparison
-        teacher_vector = self.spatial_adapter(teacher_features)
+        # Get detached teacher vector so teacher branch cannot collapse to match student
+        with torch.no_grad():
+            teacher_vector = self.spatial_adapter(teacher_features).detach()
         timestep_class = outputs['timestep_class']
         batch_size = teacher_vector.shape[0]
 
@@ -326,7 +327,8 @@ class DavidBlockCompanion(nn.Module):
             scale = self.david_config.scales[i]
 
             # Project teacher features to match this scale
-            teacher_at_scale = self.teacher_projections[str(scale)](teacher_vector)
+            with torch.no_grad():
+                teacher_at_scale = self.teacher_projections[str(scale)](teacher_vector).detach()
 
             # Cosine similarity loss
             cos_sim = F.cosine_similarity(scale_features, teacher_at_scale, dim=-1)
@@ -340,24 +342,9 @@ class DavidBlockCompanion(nn.Module):
         rose_losses = []
         for i, features in enumerate(outputs['scale_features']):
             scale = self.david_config.scales[i]
-
-            # Get centroids for this scale
-            scale_crystals = batch_crystals[..., :scale]  # [B, patterns, 5, scale]
-            centroids = scale_crystals.mean(dim=2)  # [B, patterns, scale]
-
-            # Flatten for all classes
-            all_centroids = centroids.reshape(batch_size, -1, scale)  # [B, patterns, scale]
-
-            # For Rose loss, we need [num_classes, 5, scale] format
-            # Use first pattern's full pentachoron as representative
-            first_pattern_crystals = scale_crystals[:, 0, :, :]  # [B, 5, scale]
-
-            # Create pseudo-targets based on timestep class
-            # Each sample should be closest to its own timestep's crystals
-            targets = torch.arange(batch_size, device=features.device)
-
-            # Simplified Rose loss: cosine similarity to own centroid
-            own_centroids = centroids[:, 0, :]  # [B, scale] - use first pattern
+            scale_crystals = batch_crystals[..., :scale]
+            centroids = scale_crystals.mean(dim=2)
+            own_centroids = centroids[:, 0, :]
             cos_sim = F.cosine_similarity(features, own_centroids, dim=-1)
             rose_loss = (1 - cos_sim).mean()
 
@@ -370,12 +357,8 @@ class DavidBlockCompanion(nn.Module):
         cayley_losses = []
         for i, features in enumerate(outputs['scale_features']):
             scale = self.david_config.scales[i]
-
-            # Get pentachora for this scale
-            scale_crystals = batch_crystals[..., :scale]  # [B, patterns, 5, scale]
-
-            # Use first pattern for each batch item
-            pentachora = scale_crystals[:, 0, :, :]  # [B, 5, scale]
+            scale_crystals = batch_crystals[..., :scale]
+            pentachora = scale_crystals[:, 0, :, :]
 
             cayley_loss = self.cayley_loss(pentachora)
             cayley_losses.append(cayley_loss)
@@ -383,17 +366,17 @@ class DavidBlockCompanion(nn.Module):
 
         losses['cayley'] = sum(cayley_losses) / len(cayley_losses)
 
-        # 4. Classification loss (timestep prediction)
-        # The logits predict which class (timestep_bin * num_patterns + pattern_id)
-        # For simplicity, just predict timestep bin
-        ce_loss = F.cross_entropy(
-            outputs['combined_logits'],
-            timestep_class
-        )
+        # 4. Classification loss: pool pattern logits per timestep bin via logsumexp
+        bin_logits = outputs['combined_logits'].view(
+            batch_size,
+            self.config.num_timestep_bins,
+            self.config.num_feature_patterns_per_timestep,
+        ).logsumexp(dim=-1)
+        ce_loss = F.cross_entropy(bin_logits, timestep_class)
         losses['ce'] = ce_loss
 
         # Compute accuracy
-        pred = outputs['combined_logits'].argmax(dim=-1) // self.config.num_feature_patterns_per_timestep
+        pred = bin_logits.argmax(dim=-1)
         accuracy = (pred == timestep_class).float().mean()
         losses['accuracy'] = accuracy
 

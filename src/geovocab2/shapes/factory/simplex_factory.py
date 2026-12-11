@@ -102,62 +102,66 @@ class SimplexFactory(FactoryBase):
 
     def _generate_random(self, rng, dtype) -> np.ndarray:
         """
-        Generate simplex with random vertices.
+        Generate simplex with random affinely independent vertices of shape (k+1, embed_dim).
 
-        Uses QR decomposition to ensure affine independence.
-        """
-        # Generate random matrix
-        raw = rng.standard_normal((self.num_vertices, self.embed_dim))
-
-        # QR decomposition ensures linear independence
-        q, r = np.linalg.qr(raw.T)
-        vertices = q.T[:self.num_vertices]
-
-        # Center at origin (affine independence, not just linear)
-        vertices = vertices - vertices.mean(axis=0, keepdims=True)
-
-        return vertices.astype(dtype, copy=False)
-
-    def _generate_regular(self, dtype) -> np.ndarray:
-        """
-        Generate regular simplex (all edges equal length = 1.0).
-
-        Uses standard construction where vertex i has:
-        - coordinate i: sqrt((k+1)/k)
-        - all other coordinates: -1/k
-
-        This guarantees all pairwise distances equal sqrt(2(k+1)/k).
-        Then we normalize to unit edge length.
+        Works for all embed_dim >= k (including embed_dim == k).
         """
         if self.k == 0:
             return np.zeros((1, self.embed_dim), dtype=dtype)
 
-        # Need k+1 dimensions minimum for k-simplex
-        min_dim = self.k + 1
+        # Build a full-rank random k-simplex in R^k (k+1 vertices, k edges)
+        regular_k = self._helmert_regular_numpy(self.k)
+        # Apply a random well-conditioned invertible linear map in R^k
+        A = rng.standard_normal((self.k, self.k))
+        q_a, r_a = np.linalg.qr(A)
+        diag_scale = rng.uniform(0.5, 1.5, size=(self.k,))
+        simplex_k = regular_k @ (q_a * diag_scale)
 
-        # Build in minimal embedding space
-        vertices_minimal = np.full((self.num_vertices, min_dim), -1.0 / self.k, dtype=dtype)
-
-        # Set diagonal to sqrt((k+1)/k)
-        coef = np.sqrt((self.k + 1.0) / self.k)
-        np.fill_diagonal(vertices_minimal, coef)
-
-        # Embed into higher dimensional space if needed
-        if self.embed_dim > min_dim:
-            vertices = np.zeros((self.num_vertices, self.embed_dim), dtype=dtype)
-            vertices[:, :min_dim] = vertices_minimal
+        # Embed into R^{embed_dim} via a random orthonormal basis Q of shape (embed_dim, k)
+        if self.embed_dim > self.k:
+            basis_raw = rng.standard_normal((self.embed_dim, self.k))
+            q_emb, _ = np.linalg.qr(basis_raw, mode="reduced")  # (embed_dim, k)
+            vertices = simplex_k @ q_emb.T
         else:
-            vertices = vertices_minimal[:, :self.embed_dim]
+            vertices = simplex_k
 
         # Center at origin
         vertices = vertices - vertices.mean(axis=0, keepdims=True)
+        return vertices.astype(dtype, copy=False)
 
-        # Normalize to unit edge length
-        edge_length = np.linalg.norm(vertices[1] - vertices[0])
-        if edge_length > 1e-10:
-            vertices = vertices / edge_length
-
+    @staticmethod
+    def _helmert_regular_numpy(k: int) -> np.ndarray:
+        """
+        Exact regular k-simplex in R^k via the Helmert orthonormal basis.
+        Returns shape (k+1, k) centered at the origin with unit edge lengths.
+        """
+        # Helmert matrix H of shape (k, k+1) has orthonormal rows orthogonal to 1
+        H = np.zeros((k, k + 1), dtype=np.float64)
+        for j in range(1, k + 1):
+            denom = np.sqrt(j * (j + 1.0))
+            H[j - 1, :j] = 1.0 / denom
+            H[j - 1, j] = -j / denom
+        # Rows of H.T are the k+1 vertices in R^k; pairwise distances are all sqrt(2)
+        vertices = H.T / np.sqrt(2.0)
         return vertices
+
+    def _generate_regular(self, dtype) -> np.ndarray:
+        """
+        Generate exact regular k-simplex (all C(k+1, 2) edges equal length = 1.0,
+        centroid = 0) for any embed_dim >= k.
+        """
+        if self.k == 0:
+            return np.zeros((1, self.embed_dim), dtype=dtype)
+
+        vertices_k = self._helmert_regular_numpy(self.k)  # (k+1, k)
+
+        if self.embed_dim > self.k:
+            vertices = np.zeros((self.num_vertices, self.embed_dim), dtype=np.float64)
+            vertices[:, :self.k] = vertices_k
+        else:
+            vertices = vertices_k
+
+        return vertices.astype(dtype, copy=False)
 
     def _generate_uniform(self, rng, dtype) -> np.ndarray:
         """
@@ -220,50 +224,40 @@ class SimplexFactory(FactoryBase):
         return (vertices * self.scale).to(dev)
 
     def _generate_random_torch(self, gen, dtype) -> "torch.Tensor":
-        """Random simplex using QR decomposition."""
-        raw = torch.randn(
-            (self.num_vertices, self.embed_dim),
-            generator=gen,
-            dtype=dtype
-        )
-
-        q, r = torch.linalg.qr(raw.T)
-        vertices = q.T[:self.num_vertices]
-        vertices = vertices - vertices.mean(dim=0, keepdim=True)
-
-        return vertices
-
-    def _generate_regular_torch(self, dtype) -> "torch.Tensor":
-        """Regular simplex construction (vectorized, matches numpy)."""
+        """Random affinely independent k-simplex of shape (k+1, embed_dim)."""
         if self.k == 0:
             return torch.zeros((1, self.embed_dim), dtype=dtype)
 
-        min_dim = self.k + 1
+        regular_k = torch.from_numpy(self._helmert_regular_numpy(self.k)).to(torch.float32)
+        A = torch.randn((self.k, self.k), generator=gen, dtype=torch.float32)
+        q_a, _ = torch.linalg.qr(A)
+        diag_scale = torch.rand((self.k,), generator=gen, dtype=torch.float32) + 0.5
+        simplex_k = regular_k @ (q_a * diag_scale)
 
-        # Create matrix filled with -1/k
-        vertices_minimal = torch.full((self.num_vertices, min_dim), -1.0 / self.k, dtype=dtype)
-
-        # Set diagonal to sqrt((k+1)/k) - vectorized
-        coef = float(np.sqrt((self.k + 1.0) / self.k))
-        diag_size = min(self.num_vertices, min_dim)
-        diag_indices = torch.arange(diag_size, dtype=torch.long)
-        vertices_minimal[diag_indices, diag_indices] = coef
-
-        # Embed into higher dimensional space if needed
-        if self.embed_dim > min_dim:
-            vertices = torch.zeros((self.num_vertices, self.embed_dim), dtype=dtype)
-            vertices[:, :min_dim] = vertices_minimal
+        if self.embed_dim > self.k:
+            basis_raw = torch.randn((self.embed_dim, self.k), generator=gen, dtype=torch.float32)
+            q_emb, _ = torch.linalg.qr(basis_raw, mode="reduced")
+            vertices = simplex_k @ q_emb.T
         else:
-            vertices = vertices_minimal[:, :self.embed_dim]
+            vertices = simplex_k
 
-        # Center and normalize
         vertices = vertices - vertices.mean(dim=0, keepdim=True)
+        return vertices.to(dtype=dtype)
 
-        edge_length = torch.linalg.norm(vertices[1] - vertices[0])
-        if edge_length > 1e-10:
-            vertices = vertices / edge_length
+    def _generate_regular_torch(self, dtype) -> "torch.Tensor":
+        """Exact regular k-simplex construction matching NumPy backend for all embed_dim >= k."""
+        if self.k == 0:
+            return torch.zeros((1, self.embed_dim), dtype=dtype)
 
-        return vertices
+        vertices_k = torch.from_numpy(self._helmert_regular_numpy(self.k))
+
+        if self.embed_dim > self.k:
+            vertices = torch.zeros((self.num_vertices, self.embed_dim), dtype=torch.float64)
+            vertices[:, :self.k] = vertices_k
+        else:
+            vertices = vertices_k
+
+        return vertices.to(dtype=dtype)
 
     def _generate_uniform_torch(self, gen, dtype) -> "torch.Tensor":
         """Uniform hypercube sampling (vectorized)."""

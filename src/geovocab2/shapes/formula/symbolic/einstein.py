@@ -220,9 +220,11 @@ class ChristoffelSymbols(FormulaBase):
         # Compute Christoffel symbols using vectorized einsum
         # Γ^λ_μν = (1/2) g^λτ (∂g_τμ/∂x^ν + ∂g_τν/∂x^μ - ∂g_μν/∂x^τ)
 
-        # Construct the metric derivative combination
-        # term[τ,μ,ν] = ∂g_τμ/∂x^ν + ∂g_τν/∂x^μ - ∂g_μν/∂x^τ
-        term = dg + dg.transpose(-3, -2) - dg.transpose(-1, -3).transpose(-2, -1)
+        # Construct the metric derivative combination:
+        # dg[..., a, b, c] = ∂g_{ab}/∂x^c
+        # term[..., τ, μ, ν] = ∂g_τμ/∂x^ν + ∂g_τν/∂x^μ - ∂g_μν/∂x^τ
+        batch_axes = tuple(range(dg.ndim - 3))
+        term = dg + dg.transpose(-2, -1) - dg.permute(*batch_axes, -1, -3, -2)
 
         # Contract with inverse metric: Γ^λ_μν = (1/2) g^λτ term_τμν
         # einsum notation: 'lt,tmn->lmn' (without batch) or '...lt,...tmn->...lmn' (with batch)
@@ -477,13 +479,15 @@ class RiemannCurvature(FormulaBase):
         self.eps = eps
 
     def forward(self, christoffel: Tensor,
-                dchristoffel: Optional[Tensor] = None) -> Dict[str, Tensor]:
+                dchristoffel: Optional[Tensor] = None,
+                g_inv: Optional[Tensor] = None) -> Dict[str, Tensor]:
         """Compute Riemann curvature tensor.
 
         Args:
             christoffel: Christoffel symbols [..., dim, dim, dim]
             dchristoffel: Derivatives of Christoffel symbols (optional)
                          [..., dim, dim, dim, dim] where [ρ,σ,μ,ν] = ∂_ν Γ^ρ_σμ
+            g_inv: Optional inverse metric [..., dim, dim] for Ricci scalar contraction
 
         Returns:
             riemann: Riemann tensor [..., dim, dim, dim, dim]
@@ -503,25 +507,26 @@ class RiemannCurvature(FormulaBase):
 
         # Add derivative terms if available
         if dchristoffel is not None:
-            # ∂_μ Γ^ρ_νσ - ∂_ν Γ^ρ_μσ
-            # dchristoffel[ρ,σ,μ,ν] means ∂_ν Γ^ρ_σμ
-            # We need: ∂_μ Γ^ρ_νσ which is dchristoffel[ρ,ν,σ,μ]
-            #     and: ∂_ν Γ^ρ_μσ which is dchristoffel[ρ,μ,σ,ν]
-            deriv_term = (dchristoffel.permute(*range(len(dchristoffel.shape)-4), -4, -2, -1, -3) -
-                         dchristoffel.permute(*range(len(dchristoffel.shape)-4), -4, -3, -1, -2))
-            riemann = riemann + deriv_term
+            # dchristoffel[..., ρ, a, b, c] = ∂_c Γ^ρ_{ab}
+            # ∂_μ Γ^ρ_{νσ} = dchristoffel[..., r, n, s, m]
+            # ∂_ν Γ^ρ_{μσ} = dchristoffel[..., r, m, s, n]
+            d_mu = torch.einsum('...rnsm->...rsmn', dchristoffel)
+            d_nu = torch.einsum('...rmsn->...rsmn', dchristoffel)
+            riemann = riemann + (d_mu - d_nu)
 
         result = {"riemann": riemann}
 
         # Compute Ricci tensor and scalar if requested
         if self.compute_ricci:
             # Ricci tensor: R_μν = R^ρ_μρν (contract first and third indices)
-            # einsum: '...rmrn->...mn'
             ricci = torch.einsum('...rmrn->...mn', riemann)
             result["ricci"] = ricci
 
-            # Ricci scalar: R = R^μ_μ (trace of Ricci tensor)
-            ricci_scalar = torch.einsum('...mm->...', ricci)
+            # Ricci scalar: R = g^{μν} R_{μν} when inverse metric is provided
+            if g_inv is not None:
+                ricci_scalar = torch.einsum('...mn,...mn->...', g_inv, ricci)
+            else:
+                ricci_scalar = torch.einsum('...mm->...', ricci)
             result["ricci_scalar"] = ricci_scalar
 
         return result

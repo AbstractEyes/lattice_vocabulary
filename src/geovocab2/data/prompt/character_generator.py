@@ -148,17 +148,17 @@ class CleanCharacterGenerator:
         if angle:
             subject = f"{subject} {angle}"
 
-        parts = []
-        if hair:
-            parts.append(f"{subject} with {hair}")
-        else:
-            parts.append(subject)
-
         if upper_body_clothes:
             if upper_body_color:
                 subject += f" wearing {upper_body_color} {upper_body_clothes}"
             else:
                 subject += f" wearing {upper_body_clothes}"
+
+        parts = []
+        if hair:
+            parts.append(f"{subject} with {hair}")
+        else:
+            parts.append(subject)
 
         suffix = self._build_suffix()
         if suffix:

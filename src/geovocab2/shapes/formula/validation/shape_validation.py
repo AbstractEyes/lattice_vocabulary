@@ -114,8 +114,8 @@ class ShapeVolumeEstimator(FormulaBase):
             confidence = torch.tensor(0.9)
 
         elif shape_type == "cylinder":
-            # Volume of cylinder: V = πr²h
-            radius = torch.sqrt(dims[..., 0] ** 2 + dims[..., 1] ** 2) / 2
+            # Volume of cylinder: V = πr²h (x and y extents are each 2r)
+            radius = (dims[..., 0] + dims[..., 1]) / 4.0
             height = dims[..., 2]
             volume = math.pi * radius ** 2 * height
             confidence = torch.tensor(0.85)
@@ -128,8 +128,8 @@ class ShapeVolumeEstimator(FormulaBase):
             confidence = torch.tensor(0.8)
 
         elif shape_type == "cone":
-            # Volume of cone: V = (1/3)πr²h
-            radius = torch.sqrt(dims[..., 0] ** 2 + dims[..., 1] ** 2) / 2
+            # Volume of cone: V = (1/3)πr²h (x and y extents are each 2r)
+            radius = (dims[..., 0] + dims[..., 1]) / 4.0
             height = dims[..., 2]
             volume = (1.0 / 3.0) * math.pi * radius ** 2 * height
             confidence = torch.tensor(0.8)

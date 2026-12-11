@@ -7,27 +7,52 @@ Uses manual denoising loop with timestep shift control
 import sys
 import torch
 from pathlib import Path
-from PIL import Image
-from diffusers import StableDiffusionPipeline, EulerDiscreteScheduler, UNet2DConditionModel
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
+try:
+    from diffusers import StableDiffusionPipeline, EulerDiscreteScheduler, UNet2DConditionModel
+except ImportError:
+    StableDiffusionPipeline = EulerDiscreteScheduler = UNet2DConditionModel = None
 
 
 def convert_original_sd_to_diffusers(checkpoint, device="cpu"):
-    """Convert original SD checkpoint keys to diffusers format."""
-    from diffusers.pipelines.stable_diffusion.convert_from_ckpt import download_from_original_stable_diffusion_ckpt
+    """Convert original SD checkpoint path or dict to diffusers format."""
+    if StableDiffusionPipeline is None:
+        raise ImportError("diffusers is required for convert_original_sd_to_diffusers.")
 
-    print(f"   ⏳ Converting original SD format to diffusers...")
-    pipe = download_from_original_stable_diffusion_ckpt(
-        checkpoint_path_or_dict=checkpoint,
-        device=device,
-        from_safetensors=False,
-        load_safety_checker=False,
-        prediction_type="v_prediction",
-    )
-    return pipe
+    print("   ⏳ Converting original SD format to diffusers...")
+    if isinstance(checkpoint, (str, Path)):
+        return StableDiffusionPipeline.from_single_file(
+            str(checkpoint),
+            load_safety_checker=False,
+        ).to(device)
+
+    try:
+        from diffusers.pipelines.stable_diffusion.convert_from_ckpt import (
+            download_from_original_stable_diffusion_ckpt,
+        )
+        return download_from_original_stable_diffusion_ckpt(
+            checkpoint_path_or_dict=checkpoint,
+            device=device,
+            from_safetensors=False,
+            load_safety_checker=False,
+            prediction_type="v_prediction",
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "Pass a checkpoint file path to use StableDiffusionPipeline.from_single_file; "
+            "download_from_original_stable_diffusion_ckpt is unavailable in this diffusers version."
+        ) from exc
 
 
 def generate_with_shift(pipe, prompt, steps=20, cfg=7.5, shift=3.0, seed=42):
     """Manual generation with timestep shift control."""
+    if Image is None:
+        raise ImportError("Pillow (PIL) is required for generate_with_shift.")
     device = pipe.device
     dtype = pipe.unet.dtype
 
@@ -56,13 +81,21 @@ def generate_with_shift(pipe, prompt, steps=20, cfg=7.5, shift=3.0, seed=42):
     pipe.scheduler.set_timesteps(steps, device=device)
     timesteps = pipe.scheduler.timesteps.float().clone()
 
-    # Apply timestep shift
-    if shift > 0:
-        t_max = timesteps.max()
+    # Apply timestep shift and synchronize scheduler timesteps & sigmas
+    if shift > 0 and shift != 1.0:
+        t_max = timesteps.max().clamp(min=1.0)
         t_norm = timesteps / t_max
         # SD3-style shift: t' = shift * t / (1 + (shift - 1) * t)
         t_shifted = shift * t_norm / (1.0 + (shift - 1.0) * t_norm)
         timesteps = (t_shifted * t_max).long()
+        pipe.scheduler.timesteps = timesteps.to(device)
+        if hasattr(pipe.scheduler, "sigmas") and hasattr(pipe.scheduler, "alphas_cumprod"):
+            alphas_cumprod = pipe.scheduler.alphas_cumprod.to(device=device, dtype=torch.float32)
+            idx = timesteps.clamp(0, len(alphas_cumprod) - 1)
+            sigmas = ((1.0 - alphas_cumprod[idx]) / alphas_cumprod[idx]).sqrt()
+            pipe.scheduler.sigmas = torch.cat([sigmas, torch.zeros(1, device=device, dtype=sigmas.dtype)])
+        if hasattr(pipe.scheduler, "_step_index"):
+            pipe.scheduler._step_index = None
         print(
             f"      📊 Timesteps (shifted): first={timesteps[0]}, mid={timesteps[len(timesteps) // 2]}, last={timesteps[-1]}")
     else:
@@ -125,6 +158,8 @@ def generate_with_shift(pipe, prompt, steps=20, cfg=7.5, shift=3.0, seed=42):
 
 def tst_checkpoint(pt_path, prompt: str = "a beautiful landscape with mountains", timestep_shift: float = 3.0):
     """Load and test a .pt checkpoint with manual denoising."""
+    if StableDiffusionPipeline is None or Image is None:
+        raise ImportError("diffusers and Pillow are required for tst_checkpoint.")
     pt_path = Path(pt_path)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -132,7 +167,7 @@ def tst_checkpoint(pt_path, prompt: str = "a beautiful landscape with mountains"
 
     # 1. Load checkpoint
     print(f"\n📦 Loading: {pt_path.name}")
-    ckpt = torch.load(pt_path, map_location=device, weights_only=False)
+    ckpt = torch.load(pt_path, map_location=device, weights_only=True)
 
     # 2. Check if this is an original SD checkpoint
     has_full_model = any(k.startswith("model.diffusion_model.") or k.startswith("first_stage_model.")
@@ -141,7 +176,7 @@ def tst_checkpoint(pt_path, prompt: str = "a beautiful landscape with mountains"
     if has_full_model:
         print(f"   ✓ Detected original SD format")
         print(f"\n🏗️ Converting original SD checkpoint to diffusers...")
-        pipe = convert_original_sd_to_diffusers(ckpt, device=device)
+        pipe = convert_original_sd_to_diffusers(pt_path, device=device)
         print(f"   ✓ Converted and loaded pipeline")
     else:
         # Diffusers format - parse structure

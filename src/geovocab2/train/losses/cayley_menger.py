@@ -47,9 +47,10 @@ class CayleyMengerValidator(nn.Module):
         quality_result = self.quality_check.forward(pred_flat)
         quality_loss = (1.0 - quality_result['regularity']).mean()
 
-        # 3. Volume degeneracy check only (skip full volume computation)
+        # 3. Differentiable volume floor loss (non-zero gradient for degenerate simplices)
         volume_result = self.volume_calc.forward(pred_flat)
-        volume_loss = volume_result['is_degenerate'].float().mean()
+        min_vol = float(getattr(self.config, 'min_volume', 1e-2))
+        volume_loss = torch.relu(min_vol - volume_result['volume']).mean()
 
         w = self.config.validation_weights
         total_loss = (
@@ -70,27 +71,25 @@ class CayleyMengerValidator(nn.Module):
 
     def _compute_rose_score_efficient(self, vertices: Tensor) -> Tensor:
         """
-        Memory-efficient rose score using centroid-based radial vectors.
-        Avoids full edge matrix construction.
+        Regular-simplex Rose score using centroid-based radial vectors.
+        For a regular k-simplex (n = k+1 vertices), pairwise radial cosines equal -1/k.
+        Returns score in [0, 1] peaking at 1.0 when radial cosines match -1/k.
         """
         n = vertices.shape[-2]
         if n < 3:
             return torch.zeros(vertices.shape[:-2], device=vertices.device, dtype=vertices.dtype)
 
-        # Use centroid-relative vectors instead of all pairwise edges
         centroid = vertices.mean(dim=-2, keepdim=True)
         radial = vertices - centroid  # [B, k+1, dim]
 
-        # Normalize
-        norms = torch.norm(radial, dim=-1, keepdim=True).clamp(min=1e-8)
+        norms = torch.sqrt((radial ** 2).sum(dim=-1, keepdim=True) + 1e-8)
         unit_radial = radial / norms
 
-        # Efficient pairwise cosine via einsum (no intermediate [B, E, E] matrix)
         cos_matrix = torch.einsum('...id,...jd->...ij', unit_radial, unit_radial)
 
-        # Mask diagonal and take mean
         mask = ~torch.eye(n, dtype=torch.bool, device=vertices.device)
-        cos_mean = cos_matrix[..., mask].reshape(*vertices.shape[:-2], -1).mean(dim=-1)
-
-        # Map [-1, 1] -> [0, 1]
-        return (cos_mean + 1.0) * 0.5
+        off_diag = cos_matrix[..., mask].reshape(*vertices.shape[:-2], -1)
+        target_cos = -1.0 / float(n - 1)
+        # Score = 1 - mean squared error from regular simplex cosine (-1/k), clamped to [0, 1]
+        deviation = ((off_diag - target_cos) ** 2).mean(dim=-1)
+        return (1.0 - deviation).clamp(0.0, 1.0)

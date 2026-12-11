@@ -6,22 +6,38 @@ from pathlib import Path
 from .formula_base import FormulaBase
 
 _all_classes = ['FormulaBase']
+_exported = {'FormulaBase'}
 
-# Scan subdirectories
-for importer, modname, ispkg in pkgutil.iter_modules(__path__):
-    if ispkg:  # symbolic, simple, engineering, etc.
-        subpackage = importlib.import_module(f".{modname}", package=__name__)
-        subpath = Path(subpackage.__file__).parent
+# Scan subdirectories in deterministic order, loading 'experimental' last so
+# modules inside experimental/ can safely import core formulas from this package.
+_subpackages = sorted(
+    (modname for _, modname, ispkg in pkgutil.iter_modules(__path__) if ispkg),
+    key=lambda name: (name == 'experimental', name),
+)
 
-        # Scan .py files in subdirectory
-        for sub_importer, sub_modname, sub_ispkg in pkgutil.iter_modules([str(subpath)]):
-            if not sub_ispkg:
-                module = importlib.import_module(f".{modname}.{sub_modname}", package=__name__)
+for modname in _subpackages:
+    subpackage = importlib.import_module(f".{modname}", package=__name__)
+    if not getattr(subpackage, "__file__", None):
+        continue
+    subpath = Path(subpackage.__file__).parent
 
-                for name, obj in inspect.getmembers(module, inspect.isclass):
-                    if issubclass(obj, FormulaBase) and obj is not FormulaBase:
-                        globals()[name] = obj
-                        _all_classes.append(name)
+    submodules = sorted(
+        sub_modname
+        for _, sub_modname, sub_ispkg in pkgutil.iter_modules([str(subpath)])
+        if not sub_ispkg
+    )
+    for sub_modname in submodules:
+        module = importlib.import_module(f".{modname}.{sub_modname}", package=__name__)
 
-# print ("all formula imports;", _all_classes)
+        for name, obj in inspect.getmembers(module, inspect.isclass):
+            if (
+                obj.__module__ == module.__name__
+                and issubclass(obj, FormulaBase)
+                and obj is not FormulaBase
+                and name not in _exported
+            ):
+                globals()[name] = obj
+                _all_classes.append(name)
+                _exported.add(name)
+
 __all__ = _all_classes

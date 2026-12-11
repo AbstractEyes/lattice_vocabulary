@@ -618,13 +618,14 @@ class GeometricModalityFusion(nn.Module):
 
                 features.append(proj)
 
+        num_present = len(features)
         Q_feat = features[0]
-        Q = self.q_proj(Q_feat).view(B, self.num_heads, 1, self.max_seq_len, self.head_dim)
+        Q = self.q_proj(Q_feat).view(B, self.max_seq_len, self.num_heads, self.head_dim).permute(0, 2, 1, 3).unsqueeze(2)
 
         K_list, V_list = [], []
         for feat in features:
-            K = self.k_proj(feat).view(B, self.num_heads, 1, self.max_seq_len, self.head_dim)
-            V = self.v_proj(feat).view(B, self.num_heads, 1, self.max_seq_len, self.head_dim)
+            K = self.k_proj(feat).view(B, self.max_seq_len, self.num_heads, self.head_dim).permute(0, 2, 1, 3).unsqueeze(2)
+            V = self.v_proj(feat).view(B, self.max_seq_len, self.num_heads, self.head_dim).permute(0, 2, 1, 3).unsqueeze(2)
             K_list.append(K)
             V_list.append(V)
 
@@ -638,7 +639,7 @@ class GeometricModalityFusion(nn.Module):
         if self.use_angular:
             angular_weights = self._compute_angular_attention(features)
             angular_out = torch.zeros_like(features[0])
-            for i in range(self.num_modalities):
+            for i in range(num_present):
                 w = angular_weights[:, i]
                 angular_out = angular_out + w.unsqueeze(-1).unsqueeze(-1) * features[i]
             attention_outputs.append(angular_out)
@@ -646,7 +647,7 @@ class GeometricModalityFusion(nn.Module):
         if self.use_cayley:
             cayley_weights = self._compute_cayley_attention(features)
             cayley_out = torch.zeros_like(features[0])
-            for i in range(self.num_modalities):
+            for i in range(num_present):
                 w = cayley_weights[:, i]
                 cayley_out = cayley_out + w.unsqueeze(-1).unsqueeze(-1) * features[i]
             attention_outputs.append(cayley_out)
@@ -969,9 +970,19 @@ class AdaptiveCantorModalityFusion(nn.Module):
 
                 projected[name] = proj
 
-        # Stack: [batch, num_modalities, max_seq, dim]
-        B = list(projected.values())[0].shape[0]
-        stacked = torch.stack([projected[name] for name in self.modality_names], dim=1)
+        # Stack all registered modalities, zero-filling absent ones and tracking presence
+        ref_tensor = next(iter(projected.values()))
+        B = ref_tensor.shape[0]
+        present_mask = torch.tensor(
+            [name in projected for name in self.modality_names],
+            device=device,
+            dtype=torch.bool,
+        )
+        stacked = torch.stack([
+            projected[name] if name in projected
+            else torch.zeros(B, max_seq_len, self.output_dim, device=device, dtype=ref_tensor.dtype)
+            for name in self.modality_names
+        ], dim=1)
 
         # Multi-head attention with Cantor routing
         Q = self.q_proj(stacked).view(B, self.num_modalities, max_seq_len, self.num_heads, self.head_dim)
@@ -997,6 +1008,11 @@ class AdaptiveCantorModalityFusion(nn.Module):
             # Compute attention scores
             scores = torch.einsum('bhsd,bhwsd->bhsw', q_i, k_neighbors) / math.sqrt(self.head_dim)
             scores = scores / self.temperature.abs()
+
+            # Mask out absent neighbor modalities so partial-modality inputs stay clean
+            neighbor_present = present_mask[neighbors]
+            if not neighbor_present.all() and neighbor_present.any():
+                scores = scores.masked_fill(~neighbor_present.view(1, 1, 1, -1), -1e9)
 
             # Apply beta modulation for binding pairs
             if target_name in self.binding_config:
@@ -1024,8 +1040,9 @@ class AdaptiveCantorModalityFusion(nn.Module):
             out_i = torch.einsum('bhsw,bhwsd->bhsd', attn, v_neighbors)
             attended.append(out_i)
 
-        # Stack and mean over modalities: [batch, heads, seq, head_dim]
-        fused_tensor = torch.stack(attended, dim=2).mean(dim=2)
+        # Stack and mean over present modalities only: [batch, heads, seq, head_dim]
+        present_attended = [out for out, is_present in zip(attended, present_mask.tolist()) if is_present]
+        fused_tensor = torch.stack(present_attended or attended, dim=2).mean(dim=2)
 
         # Reshape back: [batch, seq, output_dim]
         fused_tensor = fused_tensor.permute(0, 2, 1, 3).reshape(B, max_seq_len, self.output_dim)
@@ -1034,9 +1051,11 @@ class AdaptiveCantorModalityFusion(nn.Module):
         output = self.out_proj(fused_tensor)
         output = self.dropout(output)
 
-        # Unpad to original sequence lengths and return dict
+        # Unpad to original sequence lengths and return dict (for present modalities)
         enriched = {}
         for name in self.modality_names:
+            if name not in original_seq_lens:
+                continue
             seq_len = original_seq_lens[name]
             enriched[name] = output[:, :seq_len, :]
 
@@ -1275,11 +1294,9 @@ class MultiModalVAE(nn.Module):
             logvar: torch.Tensor,
             generator: Optional[torch.Generator] = None
     ) -> torch.Tensor:
-        """Reparameterization trick."""
-        std = torch.exp(0.5 * logvar)
-
-        if generator is None and self.seed is not None:
-            generator = torch.Generator(device=mu.device).manual_seed(self.seed)
+        """Reparameterization trick with safe logvar clamping and non-repeating noise."""
+        logvar_clamped = torch.clamp(logvar, min=-20.0, max=20.0)
+        std = torch.exp(0.5 * logvar_clamped)
 
         if generator is not None:
             eps = torch.randn(mu.shape, generator=generator, device=mu.device, dtype=mu.dtype)
@@ -1412,8 +1429,9 @@ class MultiModalVAELoss(nn.Module):
 
         total_recon = sum(recon_losses) / total_weight if recon_losses else torch.tensor(0.0)
 
-        # 2. KL divergence (global)
-        kl_loss = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp())
+        # 2. KL divergence (global, with safe logvar clamping)
+        logvar_clamped = torch.clamp(logvar, min=-20.0, max=20.0)
+        kl_loss = -0.5 * torch.sum(1 + logvar_clamped - mu.pow(2) - logvar_clamped.exp())
         kl_loss = kl_loss / (mu.shape[0] * mu.shape[1] * mu.shape[2])
         losses['kl'] = kl_loss
 
@@ -1422,10 +1440,9 @@ class MultiModalVAELoss(nn.Module):
             alpha_reg_losses = []
             for name, alpha in alphas.items():
                 if name in per_modality_mus:
-                    # Compute per-modality KL divergence
+                    # Unit-variance Gaussian KL: KL(N(mu, I) || N(0, I)) = +0.5 * mean(mu^2) >= 0
                     mu_mod = per_modality_mus[name]
-                    kl_mod = -0.5 * torch.sum(1 - mu_mod.pow(2))
-                    kl_mod = kl_mod / (mu_mod.shape[0] * mu_mod.shape[1] * mu_mod.shape[2])
+                    kl_mod = 0.5 * torch.mean(mu_mod.pow(2))
 
                     # Alpha should correlate with KL
                     alpha_clamped = torch.sigmoid(alpha)

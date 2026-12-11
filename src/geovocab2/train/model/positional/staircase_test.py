@@ -69,7 +69,7 @@ def _hard_trit(y):
     return p
 
 class DevilStaircasePE(nn.Module):
-    """
+    r"""
     Devil's Staircase (Cantor) Positional Encoding.
     Produces per-level features: [bit_k, pdf_proxy_k] and optional sin/cos over global measure C(x).
 

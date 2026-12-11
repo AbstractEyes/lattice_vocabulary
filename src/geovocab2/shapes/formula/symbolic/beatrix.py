@@ -141,13 +141,12 @@ class CantorToBarycentric(FormulaBase):
             # Weight by bases and apply nonlinearity
             raw_scores = torch.sin(angles) * self.bases  # [..., k+1]
 
-            # Optional: modulate by PE features
+            # Optional: modulate by PE features (supports arbitrary leading batch/sequence dims)
             if pe_features is not None:
-                # Project PE features to k+1 dimensions
-                pe_proj = F.adaptive_avg_pool1d(
-                    pe_features.unsqueeze(1),
-                    self.k_plus_1
-                ).squeeze(1)  # [..., k+1]
+                pe_flat = pe_features.reshape(-1, 1, pe_features.shape[-1])
+                pe_proj = F.adaptive_avg_pool1d(pe_flat, self.k_plus_1).reshape(
+                    *pe_features.shape[:-1], self.k_plus_1
+                )
                 raw_scores = raw_scores + 0.1 * pe_proj
 
             # Softmax to barycentric
@@ -490,12 +489,21 @@ class MultiScaleConsistency(FormulaBase):
             cross_scale_correlation: Correlation between scales
         """
         batch_shape = pe_features.shape[:-1]
+        feat_dim = pe_features.shape[-1]
+
+        # Infer levels dynamically when feature dimension does not match default levels=12
+        if feat_dim != levels * features_per_level:
+            if feat_dim % features_per_level == 0 and feat_dim >= features_per_level:
+                levels = feat_dim // features_per_level
+            else:
+                levels = feat_dim
+                features_per_level = 1
 
         # Reshape to per-level
-        pe_levels = pe_features.view(*batch_shape, levels, features_per_level)
+        pe_levels = pe_features.reshape(*batch_shape, levels, features_per_level)
 
         # Select scales to analyze (evenly spaced through hierarchy)
-        scale_indices = torch.linspace(0, levels - 1, self.num_scales,
+        scale_indices = torch.linspace(0, max(0, levels - 1), self.num_scales,
                                        dtype=torch.long, device=pe_features.device)
         selected_scales = pe_levels[..., scale_indices, :]  # [..., num_scales, 2]
 

@@ -6,75 +6,20 @@ import sys
 import torch
 import subprocess
 from pathlib import Path
-from diffusers import StableDiffusionPipeline
+
+try:
+    from diffusers import StableDiffusionPipeline
+except ImportError:
+    StableDiffusionPipeline = None
 
 # ========================================================================
-# CONFIG
+# DEFAULT CONFIG (used when executed as a standalone script)
 # ========================================================================
 PT_PATH = r"E:/sd15/sd15_flowmatch_david_weighted_2_e34.pt"
 OUTPUT_PATH = r"I:\AIImageGen\AUTOMATIC1111\stable-diffusion-webui\models\Stable-diffusion\sd1\sd15_flowmatch_david_weighted_2_e34_COMFYUI.safetensors"
 BASE_MODEL = "runwayml/stable-diffusion-v1-5"
 USE_FP16 = True
 # ========================================================================
-
-print("=" * 80)
-print("PT → COMFYUI CONVERTER (Using diffusers official tools)")
-print("=" * 80)
-
-dtype = torch.float16 if USE_FP16 else torch.float32
-
-# Step 1: Load student weights
-print("\n[1/3] Loading student checkpoint...")
-ckpt = torch.load(PT_PATH, map_location='cpu', weights_only=False)
-student_state = ckpt['student']
-
-# Clean keys
-cleaned = {}
-for k, v in student_state.items():
-    k = k.replace('module.', '').replace('_orig_mod.', '').replace('unet.', '')
-    cleaned[k] = v
-
-if USE_FP16:
-    cleaned = {k: v.half() if v.dtype == torch.float32 else v for k, v in cleaned.items()}
-
-print(f"  Loaded {len(cleaned)} keys")
-
-# Step 2: Create diffusers pipeline with student weights
-print("\n[2/3] Building diffusers pipeline...")
-pipe = StableDiffusionPipeline.from_pretrained(
-    BASE_MODEL,
-    torch_dtype=dtype,
-    safety_checker=None
-)
-
-# Load student into UNet
-result = pipe.unet.load_state_dict(cleaned, strict=False)
-print(f"  UNet loaded - Missing: {len(result.missing_keys)}, Unexpected: {len(result.unexpected_keys)}")
-
-# Save to temporary directory
-temp_dir = Path(r"I:\AIImageGen\AUTOMATIC1111\stable-diffusion-webui\models\Stable-diffusion\sd1\temp")
-temp_path = temp_dir / "diffusers_pipe"
-temp_path.mkdir(parents=True, exist_ok=True)
-
-print(f"  Saving to temp: {temp_path}")
-pipe.save_pretrained(temp_path, safe_serialization=True)
-
-# Step 3: Load original SD1.5 as base
-print(f"\n[3/4] Loading original SD1.5 as base...")
-from huggingface_hub import hf_hub_download
-from safetensors.torch import load_file, save_file
-
-sd15_path = hf_hub_download(
-    "runwayml/stable-diffusion-v1-5",
-    "v1-5-pruned-emaonly.safetensors",
-    repo_type="model"
-)
-
-original_sd = load_file(sd15_path)
-print(f"  Loaded {len(original_sd)} keys from original SD1.5")
-
-# Step 4: Manual key conversion (diffusers → CompVis)
-print(f"\n[4/4] Converting UNet keys to CompVis format...")
 
 
 def convert_unet_diffusers_to_compvis(diffusers_state):
@@ -220,90 +165,74 @@ def convert_unet_diffusers_to_compvis(diffusers_state):
     return compvis
 
 
-# Get trained UNet state
-trained_unet_state = pipe.unet.state_dict()
+def convert_checkpoint(
+    pt_path: str = PT_PATH,
+    output_path: str = OUTPUT_PATH,
+    base_model: str = BASE_MODEL,
+    use_fp16: bool = USE_FP16,
+) -> bool:
+    """Convert a student .pt checkpoint to a ComfyUI-compatible SD1.5 safetensors checkpoint."""
+    if StableDiffusionPipeline is None:
+        raise ImportError("diffusers is required for convert_checkpoint")
 
-# Convert to CompVis format
-compvis_unet = convert_unet_diffusers_to_compvis(trained_unet_state)
-print(f"  Converted {len(compvis_unet)} UNet keys")
+    from huggingface_hub import hf_hub_download
+    from safetensors.torch import load_file, save_file
 
-# Build final checkpoint
-new_checkpoint = {}
+    dtype = torch.float16 if use_fp16 else torch.float32
 
-# Copy non-UNet keys from original SD
-for key, value in original_sd.items():
-    if not key.startswith('model.diffusion_model.'):
-        new_checkpoint[key] = value
+    ckpt = torch.load(pt_path, map_location='cpu', weights_only=True)
+    student_state = ckpt['student']
 
-# Add converted UNet with prefix
-for key, value in compvis_unet.items():
-    new_checkpoint[f"model.diffusion_model.{key}"] = value
+    cleaned = {}
+    for k, v in student_state.items():
+        k = k.replace('module.', '').replace('_orig_mod.', '').replace('unet.', '')
+        cleaned[k] = v
 
-print(f"  Final checkpoint: {len(new_checkpoint)} keys")
+    if use_fp16:
+        cleaned = {k: v.half() if v.dtype == torch.float32 else v for k, v in cleaned.items()}
 
-# Save
-print(f"\nSaving to: {OUTPUT_PATH}")
-Path(OUTPUT_PATH).parent.mkdir(parents=True, exist_ok=True)
-save_file(new_checkpoint, str(OUTPUT_PATH))
+    pipe = StableDiffusionPipeline.from_pretrained(
+        base_model,
+        torch_dtype=dtype,
+        safety_checker=None
+    )
+    pipe.unet.load_state_dict(cleaned, strict=False)
 
-# Validation - check key structure matches original SD
-print(f"\n" + "=" * 80)
-print("VALIDATION: Checking key structure")
-print("=" * 80)
+    sd15_path = hf_hub_download(
+        "runwayml/stable-diffusion-v1-5",
+        "v1-5-pruned-emaonly.safetensors",
+        repo_type="model"
+    )
+    original_sd = load_file(sd15_path)
 
-original_keys = set(original_sd.keys())
-converted_keys = set(new_checkpoint.keys())
+    trained_unet_state = pipe.unet.state_dict()
+    compvis_unet = convert_unet_diffusers_to_compvis(trained_unet_state)
 
-# Get UNet keys only
-original_unet_keys = {k for k in original_keys if k.startswith('model.diffusion_model.')}
-converted_unet_keys = {k for k in converted_keys if k.startswith('model.diffusion_model.')}
+    new_checkpoint = {}
+    for key, value in original_sd.items():
+        if not key.startswith('model.diffusion_model.'):
+            new_checkpoint[key] = value
+    for key, value in compvis_unet.items():
+        new_checkpoint[f"model.diffusion_model.{key}"] = value
 
-missing_keys = original_unet_keys - converted_unet_keys
-extra_keys = converted_unet_keys - original_unet_keys
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    save_file(new_checkpoint, str(out))
 
-print(f"\nOriginal SD UNet keys: {len(original_unet_keys)}")
-print(f"Converted UNet keys: {len(converted_unet_keys)}")
-print(f"Missing keys: {len(missing_keys)}")
-print(f"Extra keys: {len(extra_keys)}")
+    original_unet_keys = {k for k in original_sd.keys() if k.startswith('model.diffusion_model.')}
+    converted_unet_keys = {k for k in new_checkpoint.keys() if k.startswith('model.diffusion_model.')}
+    missing_keys = original_unet_keys - converted_unet_keys
+    extra_keys = converted_unet_keys - original_unet_keys
 
-if missing_keys or extra_keys:
-    print(f"\n❌ VALIDATION FAILED!")
+    if missing_keys or extra_keys:
+        if out.exists():
+            out.unlink()
+        return False
 
-    if missing_keys:
-        print(f"\n⚠️  MISSING KEYS ({len(missing_keys)} total):")
-        for i, key in enumerate(sorted(missing_keys)[:20], 1):
-            print(f"  {i}. {key}")
-        if len(missing_keys) > 20:
-            print(f"  ... and {len(missing_keys) - 20} more")
+    return True
 
-    if extra_keys:
-        print(f"\n⚠️  EXTRA KEYS ({len(extra_keys)} total):")
-        for i, key in enumerate(sorted(extra_keys)[:20], 1):
-            print(f"  {i}. {key}")
-        if len(extra_keys) > 20:
-            print(f"  ... and {len(extra_keys) - 20} more")
 
-    print(f"\n" + "=" * 80)
-    print("Conversion produced mismatched keys! Deleting output and exiting.")
-    print("=" * 80)
-
-    # Delete the invalid output
-    if Path(OUTPUT_PATH).exists():
-        Path(OUTPUT_PATH).unlink()
-        print(f"Deleted invalid checkpoint: {OUTPUT_PATH}")
-
-    exit(1)
-
-print(f"\n✓ VALIDATION PASSED - All UNet keys match!")
-
-# Optional: Clean up temp directory
-# import shutil
-# shutil.rmtree(temp_path)
-
-size_gb = Path(OUTPUT_PATH).stat().st_size / 1024 ** 3
-print(f"\n{'=' * 80}")
-print(f"✓ CONVERSION COMPLETE!")
-print(f"{'=' * 80}")
-print(f"Output: {OUTPUT_PATH}")
-print(f"Size: {size_gb:.2f} GB")
-print(f"\nReady for ComfyUI!")
+if __name__ == "__main__":
+    ok = convert_checkpoint()
+    if not ok:
+        sys.exit(1)

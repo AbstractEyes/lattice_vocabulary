@@ -105,7 +105,7 @@ class CantorRelationalBlock(nn.Module):
         attn_config = CantorAttentionConfig(
             dim=self.config.dim,
             num_heads=self.config.num_heads,
-            depth=self.config.cantor_depth,
+            cantor_dimensions=max(2, min(5, int(self.config.cantor_depth))),
             max_seq_len=self.config.seq_len,
             local_window=window,
             adaptive_window=self.config.use_adaptive_window,
@@ -206,7 +206,6 @@ class CantorCrossAttention(nn.Module):
         self.cantor_attn = CantorAttention(CantorAttentionConfig(
             dim=dim,
             num_heads=num_heads,
-            depth=depth,
             max_seq_len=seq_len,
             local_window=local_window,
             dropout=dropout,

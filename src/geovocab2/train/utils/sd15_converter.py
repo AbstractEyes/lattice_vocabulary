@@ -6,41 +6,78 @@ WITH PROPER WEIGHT LOADING VERIFICATION
 
 import sys
 import os
+import hashlib
 import torch
 import urllib.request
 import subprocess
 import shutil
 from pathlib import Path
-from safetensors.torch import save_file, load_file
-from huggingface_hub import HfApi
-from google.colab import userdata
-from diffusers import UNet2DConditionModel, StableDiffusionPipeline
+from typing import Optional
+
+try:
+    from safetensors.torch import save_file, load_file
+except ImportError:
+    save_file = load_file = None
+
+try:
+    from huggingface_hub import HfApi
+except ImportError:
+    HfApi = None
+
+try:
+    from google.colab import userdata
+except ImportError:
+    userdata = None
+
+try:
+    from diffusers import UNet2DConditionModel, StableDiffusionPipeline
+except ImportError:
+    UNet2DConditionModel = StableDiffusionPipeline = None
 
 # CONFIGURE YOUR REPO HERE
 REPO_ID = "AbstractPhil/sd15-flow-matching"
 
 
-def download_converter():
-    """Download official conversion script."""
-    url = "https://raw.githubusercontent.com/huggingface/diffusers/main/scripts/convert_diffusers_to_original_stable_diffusion.py"
-    output = "convert_diffusers_to_original_stable_diffusion.py"
+def download_converter(
+    converter_path: str = "convert_diffusers_to_original_stable_diffusion.py",
+    *,
+    allow_remote_download: bool = False,
+    expected_sha256: Optional[str] = None,
+    url: str = "https://raw.githubusercontent.com/huggingface/diffusers/v0.27.2/scripts/convert_diffusers_to_original_stable_diffusion.py",
+):
+    """Locate or (when explicitly opted in) download the conversion script with optional SHA-256 verification."""
+    output_path = Path(converter_path)
+    if output_path.exists():
+        return str(output_path)
 
-    if Path(output).exists():
-        return output
+    if not allow_remote_download:
+        raise FileNotFoundError(
+            f"Converter script not found at {output_path}. Pass an existing local script path "
+            f"or set allow_remote_download=True (with expected_sha256) to download explicitly."
+        )
 
     print("📥 Downloading converter script...")
-    urllib.request.urlretrieve(url, output)
+    urllib.request.urlretrieve(url, str(output_path))
+    if expected_sha256 is not None:
+        digest = hashlib.sha256(output_path.read_bytes()).hexdigest()
+        if digest.lower() != expected_sha256.lower():
+            output_path.unlink(missing_ok=True)
+            raise ValueError(
+                f"Converter checksum mismatch: expected {expected_sha256}, got {digest}"
+            )
     print("✓ Downloaded converter")
-    return output
+    return str(output_path)
 
 
 def create_pipeline_from_checkpoint(checkpoint_path: str, output_dir: str):
     """Create diffusers pipeline from student checkpoint."""
+    if UNet2DConditionModel is None or StableDiffusionPipeline is None:
+        raise ImportError("diffusers is required for create_pipeline_from_checkpoint")
 
     print(f"\n📦 Loading checkpoint: {Path(checkpoint_path).name}")
 
-    # Load checkpoint
-    checkpoint = torch.load(checkpoint_path, map_location='cpu')
+    # Load checkpoint safely
+    checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
 
     # Extract student state dict
     if 'student' in checkpoint:
@@ -174,7 +211,7 @@ def convert_pipeline_to_checkpoint(converter_script: str, pipeline_path: str, ou
     except:
         # It's a .ckpt file, load with torch
         print(f"   Loading as PyTorch checkpoint...")
-        checkpoint = torch.load(checkpoint_file, map_location='cpu')
+        checkpoint = torch.load(checkpoint_file, map_location='cpu', weights_only=True)
 
         # Extract state dict
         if 'state_dict' in checkpoint:
@@ -210,7 +247,9 @@ def upload_checkpoint(checkpoint_path: str):
     # Get HF token
     print("🔑 Getting HuggingFace token...")
     try:
-        hf_token = userdata.get('HF_TOKEN')
+        hf_token = userdata.get('HF_TOKEN') if userdata is not None else os.environ.get('HF_TOKEN')
+        if not hf_token:
+            raise RuntimeError("HF_TOKEN not found in Colab userdata or environment")
         os.environ['HF_TOKEN'] = hf_token
         print("✓ Token loaded")
     except Exception as e:
@@ -219,7 +258,7 @@ def upload_checkpoint(checkpoint_path: str):
 
     # Get checkpoint info
     ckpt_path = Path(checkpoint_path)
-    ckpt = torch.load(checkpoint_path, map_location='cpu')
+    ckpt = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
     gstep = ckpt.get('gstep', 0)
     epoch = ckpt.get('epoch', 'unknown')
 

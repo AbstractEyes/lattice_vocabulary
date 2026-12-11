@@ -340,12 +340,12 @@ class GeometricBasin(nn.Module):
             pe_features_flat = pe_levels.view(batch_size, -1)
 
             state = {
-                # === REQUIRED FOR GEOMETRIC LOSS ===
-                'cantor_measures': cantor_measures.detach(),  # [batch]
-                'pe_levels': pe_levels.detach(),  # [batch, pe_levels, features_per_level]
-                'simplex_vertices': self.class_vertices.detach(),  # [num_classes, basin_dim]
-                'basin_coords': basin_coords.detach(),  # [batch, basin_dim]
-                'pe_features': pe_features_flat.detach(),  # [batch, pe_levels * fpf]
+                # === REQUIRED FOR GEOMETRIC LOSS (keep attached to autograd graph) ===
+                'cantor_measures': cantor_measures,  # [batch]
+                'pe_levels': pe_levels,  # [batch, pe_levels, features_per_level]
+                'simplex_vertices': self.class_vertices,  # [num_classes, basin_dim]
+                'basin_coords': basin_coords,  # [batch, basin_dim]
+                'pe_features': pe_features_flat,  # [batch, pe_levels * fpf]
                 'positions': positions,  # [batch]
                 'levels': self.pe_levels,  # scalar
                 'fpf': 4,  # features per level (from BeatrixStaircasePE)

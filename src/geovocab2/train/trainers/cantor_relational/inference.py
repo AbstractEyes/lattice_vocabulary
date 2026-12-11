@@ -3,53 +3,81 @@
 # ============================================================================
 
 import torch
-from diffusers import StableDiffusionPipeline, DDIMScheduler
-from transformers import T5EncoderModel, T5Tokenizer
 from geovocab2.train.model.relational.cantor_relational import create_cantor_relational
-import matplotlib.pyplot as plt
-from tqdm.auto import tqdm
 
-# ----- LOAD PIPELINE COMPONENTS -----
-print("Loading SD1.5 components...")
-pipe = StableDiffusionPipeline.from_pretrained(
-    "runwayml/stable-diffusion-v1-5",
-    torch_dtype=torch.float16,
-    safety_checker=None
-).to('cuda')
+try:
+    from diffusers import StableDiffusionPipeline, DDIMScheduler
+except ImportError:
+    StableDiffusionPipeline = DDIMScheduler = None
 
-# Extract components we need
-vae = pipe.vae
-unet = pipe.unet
-scheduler = DDIMScheduler.from_pretrained("runwayml/stable-diffusion-v1-5", subfolder="scheduler")
-text_encoder = pipe.text_encoder
-tokenizer = pipe.tokenizer
+try:
+    from transformers import T5EncoderModel, T5Tokenizer
+except ImportError:
+    T5EncoderModel = T5Tokenizer = None
 
-print("✓ Components loaded")
+try:
+    import matplotlib.pyplot as plt
+except ImportError:
+    plt = None
 
-# ----- LOAD CANTOR MODEL -----
-print("\nLoading Cantor model...")
-checkpoint = torch.load('./checkpoints/best_model.pt', map_location='cuda')
-config = checkpoint['config']
+try:
+    from tqdm.auto import tqdm
+except ImportError:
+    def tqdm(x, *args, **kwargs):
+        return x
 
-cantor_model = create_cantor_relational(
-    dim=config['model_dim'],
-    num_heads=config['num_heads'],
-    num_blocks=config['num_blocks'],
-    seq_len=config['seq_len'],
-    cantor_depth=config['cantor_depth'],
-    local_window=config['local_window']
-)
-cantor_model.load_state_dict(checkpoint['model_state_dict'])
-cantor_model.to('cuda').eval().half()
+pipe = vae = unet = scheduler = text_encoder = tokenizer = None
+cantor_model = t5_tokenizer = t5_model = None
 
-print(f"✓ Loaded from step {checkpoint['global_step']}")
 
-# ----- LOAD T5 -----
-print("Loading T5...")
-t5_tokenizer = T5Tokenizer.from_pretrained("t5-base")
-t5_model = T5EncoderModel.from_pretrained("t5-base").to('cuda').eval().half()
+def initialize_pipeline(
+    checkpoint_path: str = './checkpoints/best_model.pt',
+    device: str = None,
+):
+    """Lazily load SD1.5, Cantor relational model, and T5 encoder."""
+    global pipe, vae, unet, scheduler, text_encoder, tokenizer
+    global cantor_model, t5_tokenizer, t5_model
 
-print("✓ Setup complete!\n")
+    if StableDiffusionPipeline is None or T5EncoderModel is None:
+        raise ImportError("diffusers and transformers are required for cantor_relational inference")
+
+    dev = device or ('cuda' if torch.cuda.is_available() else 'cpu')
+    dtype = torch.float16 if dev == 'cuda' else torch.float32
+
+    pipe = StableDiffusionPipeline.from_pretrained(
+        "runwayml/stable-diffusion-v1-5",
+        torch_dtype=dtype,
+        safety_checker=None
+    ).to(dev)
+
+    vae = pipe.vae
+    unet = pipe.unet
+    scheduler = DDIMScheduler.from_pretrained("runwayml/stable-diffusion-v1-5", subfolder="scheduler")
+    text_encoder = pipe.text_encoder
+    tokenizer = pipe.tokenizer
+
+    checkpoint = torch.load(checkpoint_path, map_location=dev, weights_only=True)
+    config = checkpoint['config']
+
+    cantor_model = create_cantor_relational(
+        dim=config['model_dim'],
+        num_heads=config['num_heads'],
+        num_blocks=config['num_blocks'],
+        seq_len=config['seq_len'],
+        cantor_depth=config['cantor_depth'],
+        local_window=config['local_window']
+    )
+    cantor_model.load_state_dict(checkpoint['model_state_dict'])
+    cantor_model.to(dev).eval()
+    if dtype == torch.float16:
+        cantor_model.half()
+
+    t5_tokenizer = T5Tokenizer.from_pretrained("t5-base")
+    t5_model = T5EncoderModel.from_pretrained("t5-base").to(dev).eval()
+    if dtype == torch.float16:
+        t5_model.half()
+
+    return pipe, cantor_model, t5_model
 
 
 # ----- ENCODING FUNCTIONS -----
@@ -236,22 +264,17 @@ def generate_comparison(prompt, seed=42):
     plt.show()
 
 
-prompts = [
-    "a beautiful sunset over mountains",
-    "abstract geometric patterns in vibrant colors",
-    "a futuristic cityscape at night",
-    "flowing water in a crystal clear stream",
-    # "ancient temple ruins covered in vines",
-    "A lone cybernetic deer with glimmering silver antlers stands beneath a fractured aurora sky, surrounded by glowing fungal trees, floating quartz shards, and bio-luminescent fog. In the distance, ruined monoliths pulse faint glyphs of a forgotten language, while translucent jellyfish swim through the air above a reflective obsidian lake. The atmosphere is electric with tension, color-shifting through prismatic hues. Distant thunderclouds churn violently."
-]  # * 200  # 1000 samples
-# ----- TEST -----
-# prompts = [
-#    "a beautiful sunset over mountains",
-#    "a robot playing piano",
-#    "a cat wearing sunglasses"
-# ]
+if __name__ == "__main__":
+    initialize_pipeline()
+    prompts = [
+        "a beautiful sunset over mountains",
+        "abstract geometric patterns in vibrant colors",
+        "a futuristic cityscape at night",
+        "flowing water in a crystal clear stream",
+        "A lone cybernetic deer with glimmering silver antlers stands beneath a fractured aurora sky, surrounded by glowing fungal trees, floating quartz shards, and bio-luminescent fog. In the distance, ruined monoliths pulse faint glyphs of a forgotten language, while translucent jellyfish swim through the air above a reflective obsidian lake. The atmosphere is electric with tension, color-shifting through prismatic hues. Distant thunderclouds churn violently."
+    ]
 
-for prompt in prompts:
-    generate_comparison(prompt, seed=42)
+    for prompt in prompts:
+        generate_comparison(prompt, seed=42)
 
-print("\n✓ Complete!")
+    print("\n✓ Complete!")

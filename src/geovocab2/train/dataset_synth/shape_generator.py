@@ -525,8 +525,11 @@ class DeterministicFactory(FactoryBase):
         arr = self._generate_numpy_impl(*args, dtype=np.float32, **kwargs)
         arr = np.ascontiguousarray(arr)
 
-        cpu_tensor = torch.from_numpy(arr).pin_memory()
-        return cpu_tensor.to(device=device, dtype=dtype, non_blocking=True)
+        cpu_tensor = torch.from_numpy(arr)
+        is_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
+        if is_cuda:
+            cpu_tensor = cpu_tensor.pin_memory()
+        return cpu_tensor.to(device=device, dtype=dtype, non_blocking=is_cuda)
 
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     # Utility Methods

@@ -380,8 +380,9 @@ class MomentumConservation(FormulaBase):
         momentum_magnitude = torch.norm(total_momentum, dim=-1)
 
         # Center of mass velocity: v_cm = Σ(m_i v_i) / Σm_i
+        # total_mass has shape [..., 1], matching total_momentum [..., dim] directly!
         total_mass = masses.sum(dim=-1, keepdim=True)
-        center_of_mass_velocity = total_momentum / (total_mass.unsqueeze(-1) + 1e-10)
+        center_of_mass_velocity = total_momentum / (total_mass + 1e-10)
 
         return {
             "momentum": momentum,
@@ -408,60 +409,35 @@ class ElasticCollision(FormulaBase):
 
     def forward(self, mass1: Tensor, mass2: Tensor,
                 velocity1: Tensor, velocity2: Tensor) -> Dict[str, Tensor]:
-        """Compute post-collision velocities.
+        """Compute post-collision velocities."""
+        # Align mass shapes with velocity shapes (handles both [..., 1] and [...] 1D/ND inputs)
+        m1 = mass1.unsqueeze(-1) if mass1.ndim < velocity1.ndim else mass1
+        m2 = mass2.unsqueeze(-1) if mass2.ndim < velocity2.ndim else mass2
 
-        Args:
-            mass1: Mass of body 1 [...]
-            mass2: Mass of body 2 [...]
-            velocity1: Velocity of body 1 [..., dim]
-            velocity2: Velocity of body 2 [..., dim]
-
-        Returns:
-            velocity1_final: v1' [..., dim]
-            velocity2_final: v2' [..., dim]
-            momentum_change: Δp [..., dim]
-            energy_loss: ΔKE (should be ~0) [...]
-        """
         if self.dim == 1:
-            # 1D elastic collision formulas
-            # v1' = ((m1-m2)v1 + 2m2v2)/(m1+m2)
-            # v2' = ((m2-m1)v2 + 2m1v1)/(m1+m2)
-
-            total_mass = mass1 + mass2
-
-            v1_final = ((mass1 - mass2) * velocity1 + 2.0 * mass2 * velocity2) / (total_mass + 1e-10)
-            v2_final = ((mass2 - mass1) * velocity2 + 2.0 * mass1 * velocity1) / (total_mass + 1e-10)
-
+            total_mass = m1 + m2
+            v1_final = ((m1 - m2) * velocity1 + 2.0 * m2 * velocity2) / (total_mass + 1e-10)
+            v2_final = ((m2 - m1) * velocity2 + 2.0 * m1 * velocity1) / (total_mass + 1e-10)
         else:
-            # 2D/3D: Use center of mass frame
-            # v_cm = (m1v1 + m2v2)/(m1+m2)
-            v_cm = (mass1.unsqueeze(-1) * velocity1 + mass2.unsqueeze(-1) * velocity2) / (mass1 + mass2).unsqueeze(-1)
-
-            # Velocities in CM frame
+            v_cm = (m1 * velocity1 + m2 * velocity2) / (m1 + m2 + 1e-10)
             v1_cm = velocity1 - v_cm
             v2_cm = velocity2 - v_cm
-
-            # In CM frame, elastic collision reverses velocities along collision axis
-            # For head-on: just reverse
-            # For general: reflect about collision axis
-
-            # Simplified: assume head-on collision (reverse velocities in CM frame)
-            v1_cm_final = -v1_cm
-            v2_cm_final = -v2_cm
-
-            # Transform back to lab frame
-            v1_final = v1_cm_final + v_cm
-            v2_final = v2_cm_final + v_cm
+            v1_final = -v1_cm + v_cm
+            v2_final = -v2_cm + v_cm
 
         # Momentum change
-        p1_initial = mass1.unsqueeze(-1) * velocity1
-        p1_final = mass1.unsqueeze(-1) * v1_final
+        p1_initial = m1 * velocity1
+        p1_final = m1 * v1_final
         momentum_change = p1_final - p1_initial
 
         # Energy check
-        KE_initial = 0.5 * (mass1 * torch.sum(velocity1 ** 2, dim=-1) + mass2 * torch.sum(velocity2 ** 2, dim=-1))
-        KE_final = 0.5 * (mass1 * torch.sum(v1_final ** 2, dim=-1) + mass2 * torch.sum(v2_final ** 2, dim=-1))
-        energy_loss = KE_final - KE_initial
+        if velocity1.ndim == mass1.ndim:
+            ke_init = 0.5 * (mass1 * (velocity1 ** 2) + mass2 * (velocity2 ** 2))
+            ke_fin = 0.5 * (mass1 * (v1_final ** 2) + mass2 * (v2_final ** 2))
+        else:
+            ke_init = 0.5 * (mass1 * torch.sum(velocity1 ** 2, dim=-1) + mass2 * torch.sum(velocity2 ** 2, dim=-1))
+            ke_fin = 0.5 * (mass1 * torch.sum(v1_final ** 2, dim=-1) + mass2 * torch.sum(v2_final ** 2, dim=-1))
+        energy_loss = ke_fin - ke_init
 
         return {
             "velocity1_final": v1_final,
@@ -666,8 +642,8 @@ class MechanicalEnergy(FormulaBase):
         kinetic_per_particle = 0.5 * masses * v_squared
         kinetic_energy = kinetic_per_particle.sum(dim=-1)
 
-        # Total energy
-        if potential_energy.ndim < kinetic_energy.ndim:
+        # Total energy: only sum PE when given per-particle [..., n_particles]
+        if potential_energy.ndim <= kinetic_energy.ndim:
             PE_total = potential_energy
         else:
             PE_total = potential_energy.sum(dim=-1)

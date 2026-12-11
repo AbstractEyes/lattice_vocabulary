@@ -1,4 +1,4 @@
-"""
+r"""
 CANTOR FORMULA SUITE
 --------------------
 Fractal geometry, infinite hierarchies, transfinite arithmetic, and multi-resolution structures.
@@ -477,41 +477,34 @@ class CantorFunction(FormulaBase):
         ## Initialize output
         #values = torch.zeros_like(t)
 
-        # Vectorized: create mask for all intervals at once
-        n_intervals = self.cantor_intervals.shape[0]
+        # Vectorized: intervals [n_intervals, 2] sorted ascending on [0, 1]
+        intervals = self.cantor_intervals.to(device=t.device, dtype=t.dtype)  # [N, 2]
+        n_intervals = intervals.shape[0]
 
-        # Reshape for broadcasting: intervals [n_intervals, 2], t [..., n_points]
-        # We need intervals [n_intervals, 1, ..., 1, 2] to broadcast with t [..., n_points]
-        intervals = self.cantor_intervals  # [n_intervals, 2]
+        t_expanded = t.unsqueeze(-1)  # [..., 1]
+        a = intervals[:, 0]  # [N]
+        b = intervals[:, 1]  # [N]
 
-        # Expand t for comparison: [..., n_points, 1]
-        t_expanded = t.unsqueeze(-1)  # [..., n_points, 1]
+        # On interval i = [a_i, b_i], f ramps linearly from i/N to (i+1)/N.
+        # On the removed middle-third gap (b_i, a_{i+1}), f is constant at (i+1)/N.
+        in_interval = (t_expanded >= a) & (t_expanded <= b)  # [..., N]
+        has_match = in_interval.any(dim=-1)
+        idx = torch.argmax(in_interval.long(), dim=-1)  # [...]
 
-        # Check which interval each t belongs to
-        # intervals shape [n_intervals, 2], we need [1, ..., 1, n_intervals, 2]
-        n_batch_dims = t.ndim
-        for _ in range(n_batch_dims):
-            intervals = intervals.unsqueeze(0)  # [1, ..., 1, n_intervals, 2]
+        a_sel = a[idx]
+        b_sel = b[idx]
+        width = (b_sel - a_sel).clamp(min=1e-12)
+        frac = ((t - a_sel) / width).clamp(0.0, 1.0)
+        inside_val = (idx.to(t.dtype) + frac) / float(n_intervals)
 
-        a = intervals[..., 0]  # [1, ..., 1, n_intervals]
-        b = intervals[..., 1]  # [1, ..., 1, n_intervals]
+        # For points in removed middle-third gaps, count how many intervals lie strictly to the left (b_i < t)
+        left_count = (b < t_expanded).sum(dim=-1).to(t.dtype)
+        gap_val = left_count / float(n_intervals)
 
-        # Check if t in [a, b]: [..., n_points, 1] vs [1, ..., 1, n_intervals]
-        in_interval = (t_expanded >= a) & (t_expanded <= b)  # [..., n_points, n_intervals]
+        values = torch.where(has_match, inside_val, gap_val).clamp(0.0, 1.0)
 
-        # Find first matching interval (lowest index)
-        # Use argmax to find first True value
-        interval_indices = torch.argmax(in_interval.long(), dim=-1)  # [..., n_points]
-
-        # Compute values: i / (n_intervals - 1)
-        values = interval_indices.float() / (n_intervals - 1.0)
-
-        # Handle points not in any interval (shouldn't happen, but for safety)
-        has_match = in_interval.any(dim=-1)  # [..., n_points]
-        values = torch.where(has_match, values, torch.zeros_like(values))
-
-        # Derivative is zero almost everywhere (on Cantor set)
-        derivative = torch.zeros_like(t)
+        # Derivative is zero almost everywhere (on removed middle-third intervals)
+        derivative = torch.where(has_match, (1.0 / (float(n_intervals) * width)), torch.zeros_like(t))
 
         return {
             "values": values,
@@ -1509,11 +1502,13 @@ class SimplexCapacityController(FormulaBase):
         centroid = vertices.mean(dim=-2, keepdim=True)
         centered = vertices - centroid
 
-        # SVD for condition number
+        # SVD for condition number over the k non-trivial simplex dimensions
+        # (centered [k+1, dim] has sum of rows == 0, so its (k+1)-th singular value is identically 0)
         try:
             U, S, Vh = torch.linalg.svd(centered, full_matrices=False)
-            condition_number = S[..., 0] / (S[..., -1] + 1e-12)
-        except:
+            min_sv_idx = max(0, min(k, S.shape[-1]) - 1)
+            condition_number = S[..., 0] / (S[..., min_sv_idx] + 1e-12)
+        except Exception:
             condition_number = torch.full(batch_shape, float('inf'),
                                          dtype=vertices.dtype, device=vertices.device)
 
@@ -1530,14 +1525,13 @@ class SimplexCapacityController(FormulaBase):
 
         health_score = (volume_score + condition_score + spread_score) / 3.0
 
-        # Generate correction force
-        # Push vertices away from centroid if degenerate
+        # Generate correction force: push vertices OUTWARD away from centroid if degenerate
         correction_force = torch.zeros_like(vertices)
 
         if torch.any(is_degenerate):
-            # Repulsion from centroid
-            to_centroid = vertices - centroid
-            repulsion = -to_centroid / (torch.norm(to_centroid, dim=-1, keepdim=True) + 1e-8)
+            # Outward vector from centroid to each vertex
+            away_from_centroid = vertices - centroid
+            repulsion = away_from_centroid / (torch.norm(away_from_centroid, dim=-1, keepdim=True) + 1e-8)
             correction_force = self.correction_strength * repulsion
 
             # Only apply to degenerate simplices

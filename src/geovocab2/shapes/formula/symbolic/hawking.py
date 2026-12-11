@@ -395,36 +395,35 @@ class KerrParameter(FormulaBase):
             ergosphere_radius: r_ergo at equator [..., n_holes]
             is_extremal: a = M (maximal spin) [..., n_holes]
         """
-        # Dimensionless spin: a = J/M (in units where c=1)
+        # Spin parameter a = J/M (length units, c=G=1); dimensionless spin chi = a / M = J / M^2
         a = angular_momentum / (mass + 1e-10)
+        chi = a / (mass + 1e-10)
 
-        # Physical constraint: a ≤ M
-        a_physical = torch.clamp(a, max=1.0)  # Normalized to M=1
+        # Physical constraint: |a| <= M  <=>  |chi| <= 1
+        a_physical = torch.clamp(a, min=-mass, max=mass)
+        chi_physical = torch.clamp(chi, min=-1.0, max=1.0)
 
         # Horizons: r_± = M ± √(M² - a²)
-        discriminant = torch.clamp(mass ** 2 - a_physical ** 2 * mass ** 2, min=0.0)
+        discriminant = torch.clamp(mass ** 2 - a_physical ** 2, min=0.0)
         sqrt_term = torch.sqrt(discriminant)
 
         r_plus = mass + sqrt_term
         r_minus = mass - sqrt_term
 
-        # Ergosphere: r_ergo = M + √(M² - a²cos²θ)
-        # At equator (θ=π/2): r_ergo = M + √(M² - 0) = M + M = 2M (for a=0)
-        # For a≠0: r_ergo = M + √(M² - a²·0) = M + M = 2M
-        # Actually: r_ergo = M + √(M² - a²cos²θ)
-        # At equator: r_ergo = 2M for any a
+        # At equator (θ=π/2): r_ergo = 2M for any a
         ergosphere_radius = 2.0 * mass
 
-        # Extremal: a = M (spin parameter = 1 in normalized units)
-        is_extremal = torch.abs(a_physical - 1.0) < 0.01
+        # Extremal: |a| = M (|chi| = 1)
+        is_extremal = torch.abs(torch.abs(chi_physical) - 1.0) < 0.01
 
         return {
             "spin_parameter": a_physical,
+            "dimensionless_spin": chi_physical,
             "outer_horizon": r_plus,
             "inner_horizon": r_minus,
             "ergosphere_radius": ergosphere_radius,
             "is_extremal": is_extremal,
-            "is_physical": a <= 1.0
+            "is_physical": torch.abs(a) <= mass + 1e-6
         }
 
 
@@ -444,36 +443,22 @@ class SingularityDetector(FormulaBase):
         self.threshold = curvature_threshold
 
     def forward(self, positions: Tensor, masses: Optional[Tensor] = None) -> Dict[str, Tensor]:
-        """Detect singularities in point configuration.
-
-        Args:
-            positions: Point positions [..., n_points, dim]
-            masses: Point masses (optional) [..., n_points]
-
-        Returns:
-            curvature: Estimated curvature at each point [..., n_points]
-            is_singular: Singularity mask [..., n_points]
-            singular_points: Indices of singular points
-            max_curvature: Maximum curvature value
-        """
+        """Detect singularities in point configuration."""
         n_points = positions.shape[-2]
 
         # Compute pairwise distances
         distances = torch.cdist(positions, positions, p=2)
 
-        # Add small epsilon to diagonal to avoid self-interaction
-        distances = distances + torch.eye(n_points, device=distances.device) * 1e-3
-
-        # Estimate curvature: sum of 1/r² (like tidal forces)
-        # K ≈ Σ_j M_j/r_ij²
-
         if masses is None:
-            masses = torch.ones(n_points, device=positions.device)
+            masses = torch.ones(*positions.shape[:-1], device=positions.device, dtype=positions.dtype)
 
-        # Curvature at point i: K_i = Σ_j≠i M_j/r_ij²
-        curvature_contributions = masses.unsqueeze(-2) / (distances ** 2 + 1e-10)
+        # Curvature at point i: K_i = Σ_{j ≠ i} M_j / r_{ij}² (mask diagonal to 0)
+        diag_mask = torch.eye(n_points, dtype=torch.bool, device=distances.device)
+        safe_dist_sq = torch.where(diag_mask, torch.ones_like(distances), distances ** 2 + 1e-10)
+        curvature_contributions = masses.unsqueeze(-2) / safe_dist_sq
+        curvature_contributions = curvature_contributions.masked_fill(diag_mask, 0.0)
 
-        # Sum over neighbors (exclude self with diagonal = 0)
+        # Sum over distinct neighbors
         curvature = curvature_contributions.sum(dim=-1)
 
         # Detect singularities

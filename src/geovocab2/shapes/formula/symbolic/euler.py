@@ -500,9 +500,9 @@ class EulerLagrange(FormulaBase):
         # For now, approximate as ∂²L/∂q∂q̇ · q̇ + ∂²L/∂q̇² · q̈
         # Simplified: assume d/dt(∂L/∂q̇) ≈ 0 for this computation
 
-        # Euler-Lagrange forces: F = d/dt(∂L/∂q̇) - ∂L/∂q
-        # Approximation: F ≈ -∂L/∂q (conservative forces)
-        forces = -dL_dq
+        # Euler-Lagrange equation: d/dt(∂L/∂q̇) = ∂L/∂q
+        # For L = T(q̇) - V(q), the generalized conservative force is F = -∂V/∂q = +∂L/∂q
+        forces = dL_dq
 
         return {
             "forces": forces,

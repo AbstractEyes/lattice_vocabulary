@@ -152,18 +152,19 @@ class BulkCaptions:
     def render_symbolic_template(advanced=False):
         templates = BulkCaptions.SYMBOLIC_TEMPLATE_ADVANCED if advanced else BulkCaptions.SYMBOLIC_TEMPLATE
         template = random.choice(templates)
-    
+
         def resolve(tag, fallback="unknown"):
-            pool = globals().get(tag.upper(), [])
+            attr_name = "OFFSET_TAGS" if tag.lower() == "offset" else tag.upper()
+            pool = getattr(BulkCaptions, attr_name, None) or []
             if not pool:
                 return fallback
             val = random.choice(pool)
-            if tag == "offset":
+            if tag.lower() == "offset":
                 return val.replace("*", random.choice(["viewed", "seen", "captured"]))
             return val
-    
+
         def extract_object_side(side="left"):
-            full = globals().get("FULL_ASSOCIATIVE", [])
+            full = getattr(BulkCaptions, "FULL_ASSOCIATIVE", None) or []
             if not full:
                 return "object"
             entry = random.choice(full)
@@ -171,11 +172,12 @@ class BulkCaptions:
             if len(parts) < 3:
                 return "object"
             return parts[1] if side == "left" else parts[-1]
-    
+
+        gender_pool = getattr(BulkCaptions, "GENDER_TYPES", None) or ["person"]
         substitutions = {
-            "gender": BulkCaptions.resolve_gender_token(random.choice(globals().get("GENDER_TYPES", ["person"]))),
-            "gender1": BulkCaptions.resolve_gender_token(random.choice(globals().get("GENDER_TYPES", ["person"]))),
-            "gender2": BulkCaptions.resolve_gender_token(random.choice(globals().get("GENDER_TYPES", ["person"]))),
+            "gender": BulkCaptions.resolve_gender_token(random.choice(gender_pool)),
+            "gender1": BulkCaptions.resolve_gender_token(random.choice(gender_pool)),
+            "gender2": BulkCaptions.resolve_gender_token(random.choice(gender_pool)),
             "pose": resolve("HUMAN_POSES"),
             "offset": resolve("offset"),
             "upper_clothing": resolve("UPPER_BODY_CLOTHES_TYPES"),
@@ -185,7 +187,7 @@ class BulkCaptions:
             "relation": resolve("RELATION_TAGS"),
             "texture": resolve("TEXTURE_TAGS"),
             "hair_style": resolve("HAIRSTYLES_TYPES"),
-            "lighting": resolve("LIGHTING_TYPES", ),
+            "lighting": resolve("LIGHTING_TYPES"),
             "hair_length": resolve("HAIR_LENGTH_TYPES"),
             "material": resolve("MATERIAL_TYPES"),
             "pattern": resolve("PATTERN_TAGS"),
@@ -197,10 +199,10 @@ class BulkCaptions:
             "jewelry": resolve("JEWELRY_TYPES"),
             "headwear": resolve("HEADWEAR_TYPES")
         }
-    
+
         for key, val in substitutions.items():
             template = template.replace(f"{{{key}}}", val)
-    
+
         return template
     
     @staticmethod

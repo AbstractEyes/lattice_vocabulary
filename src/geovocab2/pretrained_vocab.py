@@ -13,10 +13,13 @@ import pickle
 import json
 from typing import Dict, List, Optional, Tuple, Any, Iterator
 from pathlib import Path
-from huggingface_hub import login
+try:
+    from huggingface_hub import login as _hf_login
+except ImportError:
+    _hf_login = None
 
-from shapes.legacy.legacy_shape_factory import CrystalFactory
-from src.geovocab2.defaults import (
+from geovocab2.shapes.legacy.legacy_shape_factory import CrystalFactory
+from geovocab2.defaults import (
     DimensionType,
     ContentType,
     FormulaType,
@@ -24,18 +27,17 @@ from src.geovocab2.defaults import (
     UnifiedCrystalConfig,
     EPS, TokenID, TokenStr, Crystal, PooledVector
 )
+from geovocab2.data.trie import ArrowDataManager
+from geovocab2.data.cache import LRUCache
 
 
-from data.trie import (
-    ArrowDataManager,
-)
-
-from data.cache import LRUCache
-
-
-HF_TOKEN = os.environ.get("HF_TOKEN")
-print(HF_TOKEN)
-login(HF_TOKEN)
+def login_hf(token: Optional[str] = None) -> bool:
+    """Explicitly authenticate with HuggingFace Hub without logging secrets."""
+    resolved_token = token or os.environ.get("HF_TOKEN")
+    if not resolved_token or _hf_login is None:
+        return False
+    _hf_login(token=resolved_token)
+    return True
 
 
 

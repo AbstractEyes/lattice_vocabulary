@@ -22,7 +22,7 @@ import re
 from typing import Dict, List, Set, Tuple
 from collections import defaultdict, Counter
 
-from bulk_caption_data import BulkCaptions
+from geovocab2.data.prompt.bulk_caption_data import BulkCaptions
 
 # ============================================================================
 # LOAD SYMBOLIC TREE STRUCTURE

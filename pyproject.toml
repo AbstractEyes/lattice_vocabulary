@@ -14,7 +14,7 @@ keywords = ["vocabulary", "geometry", "nlp", "symbolic", "embeddings", "pentacho
 classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
-  "License :: OSI Approved :: Apache Software License",
+  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Typing :: Typed",
   "Intended Audience :: Science/Research",
@@ -23,8 +23,30 @@ classifiers = [
 
 dependencies = [
   "numpy>=1.23",
+  "torch>=2.1",
+]
+
+[project.optional-dependencies]
+data = [
   "datasets>=2.15",
-  "torch>=2.1",  # Move torch to main deps since formulas require it
+  "pyarrow>=12.0",
+  "huggingface_hub>=0.20",
+  "tqdm>=4.65",
+  "requests>=2.31",
+]
+vision = [
+  "diffusers>=0.25",
+  "transformers>=4.36",
+  "safetensors>=0.4",
+  "torchvision>=0.16",
+  "Pillow>=10.0",
+]
+viz = [
+  "matplotlib>=3.7",
+  "seaborn>=0.12",
+]
+dev = [
+  "pytest>=7.4",
 ]
 
 [project.urls]
@@ -38,3 +60,6 @@ include-package-data = true
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"*" = ["py.typed", "*.pyi"]

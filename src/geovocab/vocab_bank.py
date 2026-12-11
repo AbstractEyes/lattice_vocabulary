@@ -139,8 +139,13 @@ class VocabDeviceBank:
                 if X.ndim == 2 and X.shape == (V, D):
                     if crystals is not None:
                         crystals[i] = torch.from_numpy(X)
-                    # pooled then cached
-                    p = X.mean(axis=0).astype(np.float32, copy=False)
+                    # Prefer vocab.pooled(tid) which preserves pre-centering centroids
+                    p = vocab.pooled(tid)
+                    if p is None:
+                        p = X.mean(axis=0)
+                    p = np.asarray(p, np.float32)
+                    if np.linalg.norm(p) < 1e-6 and np.linalg.norm(X[0]) > 1e-6:
+                        p = X[0]
                 elif X.ndim == 1 and X.shape[0] == D:
                     # pooled-only bank
                     if crystals is not None:
@@ -150,8 +155,8 @@ class VocabDeviceBank:
                     raise RuntimeError(f"Unexpected embedding shape for id={tid}: {X.shape}")
                 pooled[i] = torch.from_numpy(np.asarray(p, np.float32))
 
-            # Pin if requested
-            if self.cfg.pinned_cpu:
+            # Pin only when CUDA is available
+            if self.cfg.pinned_cpu and torch.cuda.is_available():
                 ids = ids.pin_memory()
                 pooled = pooled.pin_memory()
                 if crystals is not None:
@@ -344,38 +349,54 @@ class VocabDeviceBank:
         use_pooled: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[List[List[str]]]]:
         """
-        Splits the bank evenly across provided devices, computes per-shard topk,
-        and merges on CPU. Suitable when the full bank doesn't fit on one GPU.
+        Splits the bank evenly across provided devices, moving only each shard
+        slice to its target device, computes per-shard topk, and merges on CPU.
+        Suitable when the full bank doesn't fit on one GPU.
         """
-        # Prepare per-device replicas and shard ranges
+        if not devices:
+            raise ValueError("devices must be a non-empty list")
+
+        # Snapshot CPU master shape and shard ranges
         self.lock.acquire_read()
         try:
+            if self._cpu_pooled is None:
+                raise RuntimeError("Bank not built yet.")
             N = self._cpu_pooled.shape[0]
         finally:
             self.lock.release_read()
 
+        norm_mode = normalize or self.cfg.normalize
         n_dev = len(devices)
         shard_size = math.ceil(N / n_dev)
-        shard_ranges = [(i*shard_size, min(N, (i+1)*shard_size)) for i in range(n_dev)]
+        shard_ranges = [(i * shard_size, min(N, (i + 1) * shard_size)) for i in range(n_dev)]
 
-        # Compute per-shard results
+        # Compute per-shard results (transfer only [s:e] to each device!)
         per_idx: List[torch.Tensor] = []
         per_val: List[torch.Tensor] = []
-        per_tok: List[Optional[List[List[str]]]] = []
 
         for d, (s, e) in zip(devices, shard_ranges):
-            # build a view by slicing the device replica lazily
-            dkey = self._device_str(d)
-            self.to(d)
+            if s >= e:
+                continue
             self.lock.acquire_read()
             try:
-                dev = self._dev_cache[dkey]
-                base = dev["pooled"] if use_pooled else dev["crystals"].mean(dim=1)
-                bank_slice = base[s:e]
-                if (normalize or self.cfg.normalize) == "l1":
-                    bank_slice = self._l1_normalize(bank_slice)
+                if use_pooled:
+                    if norm_mode == "l1" and self._cpu_pooled_l1 is not None:
+                        cpu_slice = self._cpu_pooled_l1[s:e]
+                        already_norm = True
+                    else:
+                        cpu_slice = self._cpu_pooled[s:e]
+                        already_norm = False
+                else:
+                    if self._cpu_crystals is None:
+                        raise RuntimeError("use_pooled=False requires stored crystals.")
+                    cpu_slice = self._cpu_crystals[s:e].mean(dim=1)
+                    already_norm = False
             finally:
                 self.lock.release_read()
+
+            bank_slice = cpu_slice.to(device=d, non_blocking=True)
+            if norm_mode == "l1" and not already_norm:
+                bank_slice = self._l1_normalize(bank_slice)
 
             # project query to device
             if isinstance(query, np.ndarray):
@@ -384,16 +405,15 @@ class VocabDeviceBank:
                 Q = query.to(device=bank_slice.device, dtype=bank_slice.dtype, non_blocking=True)
             if Q.ndim == 1:
                 Q = Q.unsqueeze(0)
-            if (normalize or self.cfg.normalize) == "l1":
+            if norm_mode == "l1":
                 Q = self._l1_normalize(Q)
 
             sims = torch.matmul(Q, bank_slice.t())  # [B, e-s]
-            vals, loc = torch.topk(sims, k=min(k, e-s), dim=-1, largest=True, sorted=True)
+            vals, loc = torch.topk(sims, k=min(k, e - s), dim=-1, largest=True, sorted=True)
             # convert local shard indices to global row indices
             glob = loc + s
             per_idx.append(glob.detach().cpu())
             per_val.append(vals.detach().cpu())
-            per_tok.append(None)  # merged later
 
         # Merge per-shard topk on CPU
         idx_cat = torch.cat(per_idx, dim=-1)

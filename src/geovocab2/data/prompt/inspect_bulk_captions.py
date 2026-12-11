@@ -12,7 +12,7 @@ import sys
 
 #sys.path.insert(0, '/mnt/user-data/uploads')
 
-from bulk_caption_data import BulkCaptions, BEATRIX_V2_SYMBOLIC_CATEGORY_TREE
+from geovocab2.data.prompt.bulk_caption_data import BulkCaptions, BEATRIX_V2_SYMBOLIC_CATEGORY_TREE
 
 
 def main():

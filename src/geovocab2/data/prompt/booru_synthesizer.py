@@ -1208,7 +1208,8 @@ class BooruSynthesizer(CaptionBase):
     def generate_batch(self, count: int, deduplicate: bool = True,
                        template_name: Optional[str] = None,
                        apply_conduit: bool = True,
-                       include_t5: bool = False) -> Union[List[str], List[Dict]]:
+                       include_t5: bool = False,
+                       max_attempts: Optional[int] = None) -> Union[List[str], List[Dict]]:
         """
         Generate a batch of captions.
 
@@ -1218,13 +1219,17 @@ class BooruSynthesizer(CaptionBase):
             template_name: Specific template (None = random)
             apply_conduit: Apply conduit injection
             include_t5: Return dicts with CLIP/T5 versions
+            max_attempts: Maximum generation attempts before stopping early
 
         Returns:
             List of strings (if include_t5=False) or List of dicts (if include_t5=True)
         """
         results = []
+        attempt_limit = max_attempts if max_attempts is not None else max(count * 20, 1000)
+        attempts = 0
 
-        while len(results) < count:
+        while len(results) < count and attempts < attempt_limit:
+            attempts += 1
             if include_t5:
                 result = self.generate_with_t5(
                     template_name=template_name,
@@ -1247,10 +1252,14 @@ class BooruSynthesizer(CaptionBase):
         return results
 
     def generate_iterator(self, count: int, deduplicate: bool = True,
-                          apply_conduit: bool = True) -> Iterator[str]:
+                          apply_conduit: bool = True,
+                          max_attempts: Optional[int] = None) -> Iterator[str]:
         """Generate captions as an iterator (memory efficient)."""
         generated = 0
-        while generated < count:
+        attempt_limit = max_attempts if max_attempts is not None else max(count * 20, 1000)
+        attempts = 0
+        while generated < count and attempts < attempt_limit:
+            attempts += 1
             caption = self.generate(apply_conduit=apply_conduit)
 
             if deduplicate:

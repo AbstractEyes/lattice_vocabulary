@@ -309,20 +309,13 @@ class AngleBetweenVectors(FormulaBase):
         cos_angle = dot / (norm_a * norm_b + 1e-10)
         cos_angle = torch.clamp(cos_angle, -1.0, 1.0)
 
-        # Angle
-        angle = torch.acos(cos_angle)
+        # Angle in radians
+        angle_rad = torch.acos(cos_angle)
+        threshold_rad = 0.08726646259971647  # ~5 degrees in radians
 
-        if self.degrees:
-            angle = angle * 180.0 / math.pi
-            threshold_ortho = 5.0  # degrees
-            threshold_parallel = 5.0
-        else:
-            threshold_ortho = 0.087  # ~5 degrees in radians
-            threshold_parallel = 0.087
-
-        # Check special cases
-        is_orthogonal = torch.abs(angle - math.pi/2) < threshold_ortho
-        is_parallel = (angle < threshold_parallel) | (angle > (math.pi - threshold_parallel))
+        is_orthogonal = torch.abs(angle_rad - math.pi / 2.0) < threshold_rad
+        is_parallel = (angle_rad < threshold_rad) | (angle_rad > (math.pi - threshold_rad))
+        angle = angle_rad * 180.0 / math.pi if self.degrees else angle_rad
 
         return {
             "angle": angle,
@@ -411,8 +404,8 @@ class LinearInterpolation(FormulaBase):
             result = (1.0 - t) * a + t * b
             is_extrapolating = (t < 0) | (t > 1.0)
         else:
-            # General case: ensure t has extra dim for element-wise operation
-            if t.shape != a.shape[:-1]:
+            # General case: unsqueeze trailing dim when t has fewer dims than a (e.g. t.shape == a.shape[:-1])
+            if t.ndim < a.ndim:
                 t_expanded = t.unsqueeze(-1)
             else:
                 t_expanded = t
@@ -437,55 +430,36 @@ class SphericalInterpolation(FormulaBase):
         super().__init__("slerp", "f.atomic.slerp")
 
     def forward(self, a: Tensor, b: Tensor, t: Tensor) -> Dict[str, Tensor]:
-        """Spherical interpolation.
-
-        Args:
-            a: Start vectors [..., dim] (will be normalized)
-            b: End vectors [..., dim] (will be normalized)
-            t: Interpolation parameter [...]
-
-        Returns:
-            result: Interpolated unit vectors [..., dim]
-            angle: Angle between a and b [...]
-        """
-        # Normalize inputs
+        """Spherical interpolation with safe handling of parallel and antipodal vectors."""
         a_norm = a / (torch.norm(a, dim=-1, keepdim=True) + 1e-10)
         b_norm = b / (torch.norm(b, dim=-1, keepdim=True) + 1e-10)
 
-        # Dot product (cos of angle)
-        dot = torch.sum(a_norm * b_norm, dim=-1)
-        dot = torch.clamp(dot, -1.0, 1.0)
-
-        # Angle
+        dot = torch.sum(a_norm * b_norm, dim=-1).clamp(-1.0, 1.0)
         theta = torch.acos(dot)
+        t_expanded = t.unsqueeze(-1) if t.ndim < a.ndim else t
 
-        # Ensure t has right shape
-        if t.ndim < a.ndim:
-            t_expanded = t.unsqueeze(-1)
-        else:
-            t_expanded = t
-
-        # SLERP formula
-        # If angle is small, fall back to lerp
         use_lerp = theta < 1e-3
+        is_antipodal = theta > (math.pi - 1e-3)
+
+        sin_theta = torch.sin(theta).unsqueeze(-1)
+        safe_sin = torch.where(sin_theta.abs() < 1e-6, torch.ones_like(sin_theta), sin_theta)
+        weight_a = torch.sin((1.0 - t_expanded) * theta.unsqueeze(-1)) / safe_sin
+        weight_b = torch.sin(t_expanded * theta.unsqueeze(-1)) / safe_sin
+        result = weight_a * a_norm + weight_b * b_norm
 
         if use_lerp.any():
-            # Linear interpolation for small angles
             result_lerp = (1.0 - t_expanded) * a_norm + t_expanded * b_norm
             result_lerp = result_lerp / (torch.norm(result_lerp, dim=-1, keepdim=True) + 1e-10)
+            result = torch.where(use_lerp.unsqueeze(-1), result_lerp, result)
 
-        # SLERP for larger angles
-        sin_theta = torch.sin(theta).unsqueeze(-1)
-        weight_a = torch.sin((1.0 - t_expanded) * theta.unsqueeze(-1)) / (sin_theta + 1e-10)
-        weight_b = torch.sin(t_expanded * theta.unsqueeze(-1)) / (sin_theta + 1e-10)
-
-        result_slerp = weight_a * a_norm + weight_b * b_norm
-
-        # Choose based on angle
-        if use_lerp.any():
-            result = torch.where(use_lerp.unsqueeze(-1), result_lerp, result_slerp)
-        else:
-            result = result_slerp
+        if is_antipodal.any():
+            basis = torch.zeros_like(a_norm)
+            min_idx = torch.argmin(a_norm.abs(), dim=-1, keepdim=True)
+            basis.scatter_(-1, min_idx, 1.0)
+            ortho = basis - torch.sum(basis * a_norm, dim=-1, keepdim=True) * a_norm
+            ortho = ortho / (torch.norm(ortho, dim=-1, keepdim=True) + 1e-10)
+            result_anti = torch.cos(t_expanded * math.pi) * a_norm + torch.sin(t_expanded * math.pi) * ortho
+            result = torch.where(is_antipodal.unsqueeze(-1), result_anti, result)
 
         return {
             "result": result,

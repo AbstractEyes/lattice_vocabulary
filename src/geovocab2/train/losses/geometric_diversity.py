@@ -29,7 +29,7 @@ class BatchedGeometricDiversityLoss(nn.Module):
 
     def __init__(
             self,
-            margin: float = 2.0,
+            margin: float = 1.0,
             temperature: float = 0.1,
             intra_weight: float = 1.0,
             inter_weight: float = 2.0,
@@ -51,92 +51,50 @@ class BatchedGeometricDiversityLoss(nn.Module):
             labels: torch.Tensor,  # [B,]
             token_diversity: torch.Tensor = None  # [B,] optional
     ) -> Dict[str, torch.Tensor]:
-        """
-        Compute batched geometric diversity loss.
-
-        Returns dict with:
-            - total: combined loss
-            - intra_class_loss: compactness within classes
-            - inter_class_loss: separation between classes
-            - volume_diversity: encourages varied simplex volumes
-            - complexity_reward: rewards high volumes (3D salience)
-        """
         B = geometric_stream.shape[0]
         device = geometric_stream.device
 
-        # Pool geometric features: [B, num_tokens, geom_dim] -> [B, geom_dim]
         geom_pooled = geometric_stream.mean(dim=1)
-
-        # Normalize for stable distances
         geom_norm = F.normalize(geom_pooled, p=2, dim=1)
-
-        # ====================================================================
-        # 1. PAIRWISE DISTANCES (fully vectorized)
-        # ====================================================================
-        # Compute all pairwise distances: [B, B]
         dists = torch.cdist(geom_norm, geom_norm, p=2)
 
-        # Create label comparison matrix: [B, B]
-        # same_class[i,j] = 1 if labels[i] == labels[j], else 0
         same_class = (labels.unsqueeze(0) == labels.unsqueeze(1)).float()
         diff_class = 1.0 - same_class
 
-        # Mask out diagonal (self-comparisons)
         mask = 1.0 - torch.eye(B, device=device)
         same_class = same_class * mask
         diff_class = diff_class * mask
 
-        # ====================================================================
-        # 2. INTRA-CLASS COMPACTNESS (pull same class together)
-        # ====================================================================
-        # Average distance to same-class neighbors
         same_class_dists = dists * same_class
-
-        # Only compute if there are same-class pairs
         num_same_pairs = same_class.sum()
         if num_same_pairs > 0:
             intra_loss = same_class_dists.sum() / num_same_pairs
         else:
-            intra_loss = torch.tensor(0.0, device=device)
+            intra_loss = geometric_stream.sum() * 0.0
 
-        # ====================================================================
-        # 3. INTER-CLASS SEPARATION (push different classes apart)
-        # ====================================================================
-        # Use contrastive margin loss: penalize if distance < margin
         diff_class_dists = dists * diff_class
-
-        # Apply margin: max(0, margin - distance)
         margin_violations = F.relu(self.margin - diff_class_dists) * diff_class
-
-        # Only compute if there are different-class pairs
         num_diff_pairs = diff_class.sum()
         if num_diff_pairs > 0:
             inter_loss = margin_violations.sum() / num_diff_pairs
         else:
-            inter_loss = torch.tensor(0.0, device=device)
+            inter_loss = geometric_stream.sum() * 0.0
 
-        # ====================================================================
-        # 4. VOLUME DIVERSITY (different classes should have different volumes)
-        # ====================================================================
-        # Encourage high variance in simplex volumes
-        # Higher std = more diverse volumes = better discrimination
-        volume_diversity_loss = -simplex_volumes.std()  # Negative = penalize low variance
+        # Bounded positive volume diversity penalty (safe for B == 1; cannot diverge to -inf)
+        if B > 1:
+            vol_std = torch.sqrt(simplex_volumes.var(unbiased=False) + 1e-8)
+            volume_diversity_loss = torch.exp(-vol_std)
+        else:
+            volume_diversity_loss = simplex_volumes.sum() * 0.0
 
-        # ====================================================================
-        # 5. COMPLEXITY REWARD (reward 3D salient objects)
-        # ====================================================================
-        # Higher volumes = more 3D complex = should be preserved
-        # This biases geometry toward faces, animals, vehicles vs flat objects
-        complexity_reward = -simplex_volumes.mean()  # Negative = maximize volumes
+        # Bounded positive complexity reward (decreases smoothly toward 0 as volume increases)
+        complexity_reward = torch.exp(-simplex_volumes.clamp(min=0.0).mean())
 
-        # ====================================================================
-        # 6. COMBINE LOSSES
-        # ====================================================================
         total_loss = (
-                self.intra_weight * intra_loss +  # Compact clusters
-                self.inter_weight * inter_loss +  # Separated classes
-                self.volume_weight * volume_diversity_loss +  # Diverse volumes
-                self.complexity_weight * complexity_reward  # Reward complexity
+                self.intra_weight * intra_loss +
+                self.inter_weight * inter_loss +
+                self.volume_weight * volume_diversity_loss +
+                self.complexity_weight * complexity_reward
         )
 
         return {
@@ -145,8 +103,8 @@ class BatchedGeometricDiversityLoss(nn.Module):
             'inter_class_loss': inter_loss,
             'volume_diversity_loss': volume_diversity_loss,
             'complexity_reward': complexity_reward,
-            'mean_intra_dist': same_class_dists.sum() / num_same_pairs if num_same_pairs > 0 else torch.tensor(0.0),
-            'mean_inter_dist': diff_class_dists.sum() / num_diff_pairs if num_diff_pairs > 0 else torch.tensor(0.0)
+            'mean_intra_dist': same_class_dists.sum() / num_same_pairs if num_same_pairs > 0 else torch.tensor(0.0, device=device),
+            'mean_inter_dist': diff_class_dists.sum() / num_diff_pairs if num_diff_pairs > 0 else torch.tensor(0.0, device=device)
         }
 
 

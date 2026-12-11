@@ -424,13 +424,13 @@ SYMBOLIC_TREE = {
                     "grammar_role": "prepositional_phrase",
                 },
                 "object_left": {
-                    "list": "LEFT_OBJECT_TYPES",
+                    "list": "OBJECT_TYPES",
                     "weight": 0.3,
                     "grammar_role": "noun",
                     "prepositional": "to the left",
                 },
                 "object_right": {
-                    "list": "RIGHT_OBJECT_TYPES",
+                    "list": "OBJECT_TYPES",
                     "weight": 0.3,
                     "grammar_role": "noun",
                     "prepositional": "to the right",
@@ -722,19 +722,22 @@ class RuleEngine:
         return limits
 
     def is_blacklisted(self, path1: str, path2: str) -> bool:
-        """Check if combination is blacklisted"""
+        """Check if combination is blacklisted (supports full paths, leaf names, and wildcards)."""
+        leaf1 = path1.split(".")[-1]
+        leaf2 = path2.split(".")[-1]
+
+        def _matches(pattern: str, path: str, leaf: str) -> bool:
+            if "*" in pattern:
+                regex = "^" + pattern.replace(".", r"\.").replace("*", ".*") + "$"
+                return bool(re.match(regex, path))
+            if "." in pattern:
+                return path == pattern
+            return path == pattern or leaf == pattern
+
         for item1, item2 in self.blacklist:
-            # Support wildcards
-            if "*" in item1 or "*" in item2:
-                pattern1 = item1.replace(".", r"\.").replace("*", ".*")
-                pattern2 = item2.replace(".", r"\.").replace("*", ".*")
-                if (re.match(pattern1, path1) and re.match(pattern2, path2)) or \
-                   (re.match(pattern1, path2) and re.match(pattern2, path1)):
-                    return True
-            else:
-                if (path1 == item1 and path2 == item2) or \
-                   (path1 == item2 and path2 == item1):
-                    return True
+            if (_matches(item1, path1, leaf1) and _matches(item2, path2, leaf2)) or \
+               (_matches(item1, path2, leaf2) and _matches(item2, path1, leaf1)):
+                return True
         return False
 
     def check_requirements(self, path: str, selected_paths: List[str]) -> bool:
@@ -1416,17 +1419,27 @@ Date: 2025-10-26
 
 import sys
 import os
-
-sys.path.insert(0, os.path.abspath('.'))
-
 import random
 import json
 from collections import Counter, defaultdict
 from typing import Dict, List, Tuple, Any
 import numpy as np
-from tqdm import tqdm
-import matplotlib.pyplot as plt
-import seaborn as sns
+
+try:
+    from tqdm import tqdm
+except ImportError:
+    def tqdm(iterable, *args, **kwargs):
+        return iterable
+
+try:
+    import matplotlib.pyplot as plt
+except ImportError:
+    plt = None
+
+try:
+    import seaborn as sns
+except ImportError:
+    sns = None
 
 # Import the synthesis system
 #from synthesis_tree import create_synthesis_system

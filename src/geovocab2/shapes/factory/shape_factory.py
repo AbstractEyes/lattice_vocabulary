@@ -139,20 +139,25 @@ class SimpleShapeFactory(FactoryBase):
         return points * self.scale
 
     def _generate_cube_numpy(self, rng, dtype) -> np.ndarray:
-        """Generate cube vertices (2^d corners + face samples)."""
-        # Generate all corner vertices
-        n_corners = 2 ** min(self.embed_dim, 10)  # Cap for high dims
+        """Generate cube vertices honoring self.resolution."""
+        max_corners = 2 ** min(self.embed_dim, 10)
+        n_corners = min(self.resolution, max_corners)
+        if n_corners == max_corners:
+            corner_indices = np.arange(n_corners)
+        else:
+            corner_indices = rng.choice(max_corners, size=n_corners, replace=False)
+
         corners = np.array(
-            [[(-1)**((i >> j) & 1) for j in range(self.embed_dim)]
-             for i in range(n_corners)],
+            [[(-1) ** ((int(i) >> j) & 1) for j in range(self.embed_dim)]
+             for i in corner_indices],
             dtype=dtype
         )
 
-        # Sample additional points on faces
-        n_face_samples = max(4, self.resolution - n_corners)
-        face_points = rng.uniform(-1, 1, size=(n_face_samples, self.embed_dim))
+        n_face_samples = max(0, self.resolution - n_corners)
+        if n_face_samples == 0:
+            return corners
 
-        # Project to cube surface (randomly pick dimension to clamp)
+        face_points = rng.uniform(-1, 1, size=(n_face_samples, self.embed_dim))
         for i in range(n_face_samples):
             dim = rng.integers(0, self.embed_dim)
             face_points[i, dim] = rng.choice([-1.0, 1.0])
@@ -227,33 +232,39 @@ class SimpleShapeFactory(FactoryBase):
             [ 1, -1, -1],
             [ 1,  1, -1],
             [-1,  1, -1]
-        ])
+        ], dtype=np.float64)
 
-        # Sample points on triangular faces
-        n_face = (self.resolution - 5) // 4
-        face_points = []
+        core_vertices = np.vstack([apex, base_corners])
+        if self.resolution <= 5:
+            points_3d = core_vertices[:self.resolution]
+        else:
+            # Sample points on triangular faces
+            n_face = max(0, (self.resolution - 5) // 4)
+            face_points = []
 
-        for i in range(4):
-            corner1 = base_corners[i]
-            corner2 = base_corners[(i+1) % 4]
+            for i in range(4):
+                corner1 = base_corners[i]
+                corner2 = base_corners[(i + 1) % 4]
 
-            # Random barycentric coordinates for triangular face
-            for _ in range(n_face):
-                u, v = rng.random(2)
-                if u + v > 1:
-                    u, v = 1-u, 1-v
-                w = 1 - u - v
+                for _ in range(n_face):
+                    u, v = rng.random(2)
+                    if u + v > 1:
+                        u, v = 1 - u, 1 - v
+                    w = 1 - u - v
+                    face_points.append(w * apex[0] + u * corner1 + v * corner2)
 
-                point = w * apex[0] + u * corner1 + v * corner2
-                face_points.append(point)
+            parts = [core_vertices]
+            if face_points:
+                parts.append(np.asarray(face_points, dtype=np.float64))
 
-        # Sample base
-        n_base = self.resolution - 5 - len(face_points)
-        base_points = rng.uniform(-1, 1, size=(n_base, 2))
-        base_z = np.full((n_base, 1), -1.0)
-        base_samples = np.hstack([base_points, base_z])
+            # Sample base
+            n_base = max(0, self.resolution - 5 - len(face_points))
+            if n_base > 0:
+                base_points = rng.uniform(-1, 1, size=(n_base, 2))
+                base_z = np.full((n_base, 1), -1.0)
+                parts.append(np.hstack([base_points, base_z]))
 
-        points_3d = np.vstack([apex, base_corners, np.array(face_points), base_samples])
+            points_3d = np.vstack(parts)
 
         # Embed in higher dimensions if needed
         if self.embed_dim > 3:
@@ -349,21 +360,24 @@ class SimpleShapeFactory(FactoryBase):
         return (points * self.scale).to(dev)
 
     def _generate_cube_torch(self, gen, dtype) -> "torch.Tensor":
-        """Generate cube vertices."""
-        n_corners = 2 ** min(self.embed_dim, 10)
+        """Generate cube vertices honoring self.resolution."""
+        max_corners = 2 ** min(self.embed_dim, 10)
+        n_corners = min(self.resolution, max_corners)
 
-        # Generate corners
-        indices = torch.arange(n_corners, dtype=torch.long)
+        if n_corners == max_corners:
+            indices = torch.arange(n_corners, dtype=torch.long)
+        else:
+            indices = torch.randperm(max_corners, generator=gen)[:n_corners]
+
         corners = torch.zeros((n_corners, self.embed_dim), dtype=dtype)
-
         for j in range(self.embed_dim):
             corners[:, j] = (-1.0) ** ((indices >> j) & 1).float()
 
-        # Face samples
-        n_face = max(4, self.resolution - n_corners)
-        face_points = torch.rand((n_face, self.embed_dim), generator=gen, dtype=dtype) * 2 - 1
+        n_face = max(0, self.resolution - n_corners)
+        if n_face == 0:
+            return corners
 
-        # Project to faces
+        face_points = torch.rand((n_face, self.embed_dim), generator=gen, dtype=dtype) * 2 - 1
         for i in range(n_face):
             dim = torch.randint(0, self.embed_dim, (1,), generator=gen).item()
             face_points[i, dim] = torch.randint(0, 2, (1,), generator=gen).item() * 2.0 - 1.0
@@ -430,31 +444,37 @@ class SimpleShapeFactory(FactoryBase):
             [-1,  1, -1]
         ], dtype=dtype)
 
-        # Sample faces
-        n_face = (self.resolution - 5) // 4
-        face_points_list = []
+        core = torch.cat([apex, base_corners], dim=0)
+        if self.resolution <= 5:
+            points_3d = core[:self.resolution]
+        else:
+            n_face = max(0, (self.resolution - 5) // 4)
+            parts = [core]
+            total_face = 0
+            if n_face > 0:
+                face_points_list = []
+                for i in range(4):
+                    corner1 = base_corners[i]
+                    corner2 = base_corners[(i + 1) % 4]
 
-        for i in range(4):
-            corner1 = base_corners[i]
-            corner2 = base_corners[(i+1) % 4]
+                    uv = torch.rand((n_face, 2), generator=gen, dtype=dtype)
+                    mask = (uv[:, 0] + uv[:, 1]) > 1
+                    uv[mask] = 1 - uv[mask]
 
-            uv = torch.rand((n_face, 2), generator=gen, dtype=dtype)
-            mask = (uv[:, 0] + uv[:, 1]) > 1
-            uv[mask] = 1 - uv[mask]
+                    w = 1 - uv.sum(dim=1, keepdim=True)
+                    pts = w * apex + uv[:, 0:1] * corner1 + uv[:, 1:2] * corner2
+                    face_points_list.append(pts)
+                face_points = torch.cat(face_points_list, dim=0)
+                total_face = len(face_points)
+                parts.append(face_points)
 
-            w = 1 - uv.sum(dim=1, keepdim=True)
-            points = w * apex + uv[:, 0:1] * corner1 + uv[:, 1:2] * corner2
-            face_points_list.append(points)
+            n_base = max(0, self.resolution - 5 - total_face)
+            if n_base > 0:
+                base_xy = torch.rand((n_base, 2), generator=gen, dtype=dtype) * 2 - 1
+                base_z = torch.full((n_base, 1), -1.0, dtype=dtype)
+                parts.append(torch.cat([base_xy, base_z], dim=1))
 
-        face_points = torch.cat(face_points_list, dim=0)
-
-        # Base samples
-        n_base = self.resolution - 5 - len(face_points)
-        base_xy = torch.rand((n_base, 2), generator=gen, dtype=dtype) * 2 - 1
-        base_z = torch.full((n_base, 1), -1.0, dtype=dtype)
-        base_samples = torch.cat([base_xy, base_z], dim=1)
-
-        points_3d = torch.cat([apex, base_corners, face_points, base_samples], dim=0)
+            points_3d = torch.cat(parts, dim=0)
 
         if self.embed_dim > 3:
             points = torch.zeros((len(points_3d), self.embed_dim), dtype=dtype)

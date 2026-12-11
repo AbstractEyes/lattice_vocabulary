@@ -102,7 +102,7 @@ class CantorAttentionPlus(nn.Module):
         # ⇩ add this block (identical to your baseline)
         for (cn, ck), tbl in sorted(self.routes_cache.items()):
             if ck == k and cn >= n:
-                r = tbl[:n, :].clamp_(0, n - 1)
+                r = tbl[:n, :].clone().clamp_(0, n - 1)
                 self.routes_cache[key] = r
                 return r.to(device)
         # fall back to on-demand build only if no larger cached table exists
@@ -143,16 +143,16 @@ class CantorAttentionPlus(nn.Module):
 
         if self.cfg.causal:
             pos = torch.arange(seq_len, device=dev).view(1,1,seq_len,1)
-            scores = scores.masked_fill(routes_bc > pos, torch.finfo(scores.dtype).min)
+            scores = scores.masked_fill(routes_bc > pos, float('-inf'))
 
         if self.cfg.enable_attention_mask and (attention_mask is not None):
             am = attention_mask
             if am.dim() == 2: am = am.to(dev).unsqueeze(1).unsqueeze(1)  # (B,1,1,n)
             else:             am = am.to(dev)
             am_g = torch.take_along_dim(am.expand(B,1,seq_len,seq_len), routes_bc, dim=3)  # (B,1,n,k)
-            scores = scores.masked_fill(am_g == 0, torch.finfo(scores.dtype).min)
+            scores = scores.masked_fill(am_g == 0, float('-inf'))
 
-        # all-masked guard: lift self to zero only if entire row is −inf
+        # all-masked guard: lift row to zero only if entire row is -inf
         all_masked = torch.isneginf(scores).all(dim=-1, keepdim=True)
         if all_masked.any():
             scores = torch.where(all_masked, torch.zeros_like(scores), scores)

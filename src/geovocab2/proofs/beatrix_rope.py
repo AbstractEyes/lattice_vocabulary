@@ -220,14 +220,12 @@ class FractalBert(nn.Module):
 
         # 3. Layers
         for layer in self.layers:
-            # Gradient Checkpointing is MANDATORY for 200k
-            def layer_fn(h_curr):
-                # Attn
-                attn_out = layer['attn'](h_curr, cantor_coords, routes)
-                h_mid = layer['norm1'](h_curr + attn_out)
-                # FFN
-                ffn_out = layer['ffn'](h_mid)
-                return layer['norm2'](h_mid + ffn_out)
+            # Bind `layer` by value to avoid late-binding loop-closure bug in checkpoint recomputation
+            def layer_fn(h_curr, _layer=layer):
+                attn_out = _layer['attn'](h_curr, cantor_coords, routes)
+                h_mid = _layer['norm1'](h_curr + attn_out)
+                ffn_out = _layer['ffn'](h_mid)
+                return _layer['norm2'](h_mid + ffn_out)
 
             h = torch.utils.checkpoint.checkpoint(layer_fn, h, use_reentrant=False)
 

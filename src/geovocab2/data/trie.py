@@ -5,7 +5,7 @@ import warnings
 import threading
 from typing import Dict, List, Optional, Tuple, Any, Set
 from collections import defaultdict
-from src.geovocab2.defaults import TokenID, TokenStr, Crystal, UnifiedCrystalConfig
+from geovocab2.defaults import TokenID, TokenStr, Crystal, UnifiedCrystalConfig
 
 # Optional imports
 try:
@@ -112,27 +112,43 @@ class LexicalTrie:
         results = []
         with self._lock:
             max_depth = len(token) + max_distance
-            self._fuzzy_dfs_bounded(self.root, "", token, max_distance, results, max_depth, 0)
+            initial_row = list(range(len(token) + 1))
+            self._fuzzy_dfs_bounded(
+                self.root, "", token, max_distance, results, max_depth, 0, initial_row
+            )
         return sorted(results, key=lambda x: x[2])[:max_returned]
 
     def _fuzzy_dfs_bounded(self, node, current: str, target: str, max_dist: int,
-                           results: List, max_depth: int, depth: int):
-        """DFS with pruning and depth limit for fuzzy search"""
+                           results: List, max_depth: int, depth: int,
+                           prev_row: Optional[List[int]] = None):
+        """DFS with admissible Levenshtein row-min pruning and depth limit."""
         if depth > max_depth:
             return
 
-        if abs(len(current) - len(target)) > max_dist:
+        if prev_row is None:
+            prev_row = list(range(len(target) + 1))
+
+        if node.is_terminal and prev_row[-1] <= max_dist:
+            results.append((current, node, prev_row[-1]))
+
+        if depth == max_depth or len(results) >= 100:
             return
 
-        if node.is_terminal:
-            dist = self._edit_distance(current, target)
-            if dist <= max_dist:
-                results.append((current, node, dist))
-
-        if len(results) < 100:
-            for char, child in node.children.items():
-                self._fuzzy_dfs_bounded(child, current + char, target, max_dist,
-                                        results, max_depth, depth + 1)
+        t_len = len(target)
+        for char, child in node.children.items():
+            curr_row = [prev_row[0] + 1]
+            for j in range(1, t_len + 1):
+                cost = 0 if target[j - 1] == char else 1
+                curr_row.append(min(
+                    curr_row[j - 1] + 1,      # insertion
+                    prev_row[j] + 1,          # deletion
+                    prev_row[j - 1] + cost,   # substitution
+                ))
+            if min(curr_row) <= max_dist:
+                self._fuzzy_dfs_bounded(
+                    child, current + char, target, max_dist,
+                    results, max_depth, depth + 1, curr_row
+                )
 
     @staticmethod
     def _edit_distance(s1: str, s2: str) -> int:

@@ -42,7 +42,10 @@ import torch
 import json
 from pathlib import Path
 from typing import Optional, Dict, Any, Tuple, List
-from huggingface_hub import hf_hub_download
+try:
+    from huggingface_hub import hf_hub_download
+except ImportError:
+    hf_hub_download = None
 from dataclasses import asdict
 
 # ============================================================================

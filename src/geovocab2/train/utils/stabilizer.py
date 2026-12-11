@@ -47,7 +47,20 @@ class PentachoraStabilizer:
             self._build_cuda_graph()
 
     @torch.no_grad()
+    def _sync_grads(self):
+        """Sync current p.grad tensors into binder.grad (safe with set_to_none=True)."""
+        cur = 0
+        for p in self.binder.params:
+            n = p.numel()
+            if p.grad is None:
+                self.binder.grad[cur:cur + n].zero_()
+            elif p.grad.data_ptr() != self.binder.grad[cur:cur + n].data_ptr():
+                self.binder.grad[cur:cur + n].copy_(p.grad.detach().view(-1))
+            cur += n
+
+    @torch.no_grad()
     def _should_gate(self) -> bool:
+        self._sync_grads()
         w_max = self.binder.flat.abs().max()
         g_max = self.binder.grad.abs().max()
         thresh = self.cfg["base_clamp"] * (1.0 + self.cfg["vel_gain"] * g_max)
@@ -57,6 +70,9 @@ class PentachoraStabilizer:
 
     def _build_cuda_graph(self):
         w, g = self.binder.flat, self.binder.grad
+        # Preserve live weights and grads before CUDA-graph capture warmup
+        w_backup = w.detach().clone()
+        g_backup = g.detach().clone()
         self.graph = torch.cuda.CUDAGraph()
         s = torch.cuda.Stream()
         w.zero_(); g.zero_(); torch.cuda.synchronize()
@@ -69,6 +85,9 @@ class PentachoraStabilizer:
             over = torch.relu(rel) if pexp == 2.0 else torch.relu(rel).pow(pexp)
             damp = torch.exp(-alpha * (over if pexp != 2.0 else over * over))
             w.mul_(damp).clamp_(-self.cfg["hard_ceiling"], self.cfg["hard_ceiling"])
+        torch.cuda.synchronize()
+        w.copy_(w_backup)
+        g.copy_(g_backup)
 
     @torch.no_grad()
     def _gate_now(self):

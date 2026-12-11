@@ -34,6 +34,7 @@ Formulas included:
   - CayleyMengerMatrixBuilder: Raw matrix construction
   - CayleyMengerDeterminantOnly: Determinant-only computation
 """
+import math
 from math import factorial
 from typing import Dict, Optional
 
@@ -48,61 +49,38 @@ from ..formula_base import FormulaBase
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 def validate_distance_matrix(D: Tensor, eps: float = 1e-6) -> None:
-    """Validate that D is a proper squared distance matrix.
+    """Validate that D is a proper squared distance matrix."""
+    # Respect floating-point floor (cdist matmul noise can reach ~1e-5 in fp32)
+    tol = max(eps, 1e-4 if D.dtype in (torch.float16, torch.bfloat16) else 1e-5)
 
-    Args:
-        D: Distance matrix tensor [..., N, N]
-        eps: Tolerance for numerical checks
-
-    Raises:
-        ValueError: If matrix is not symmetric or diagonal is not zero
-    """
-    # Check symmetry
-    if not torch.allclose(D, D.transpose(-2, -1), atol=eps):
+    if not torch.allclose(D, D.transpose(-2, -1), atol=tol, rtol=1e-4):
         raise ValueError("Distance matrix must be symmetric")
 
-    # Check zero diagonal
     diagonal = torch.diagonal(D, dim1=-2, dim2=-1)
-    if not torch.allclose(diagonal, torch.zeros_like(diagonal), atol=eps):
+    if not torch.allclose(diagonal, torch.zeros_like(diagonal), atol=tol):
         raise ValueError("Distance matrix diagonal must be zero (distances from point to itself)")
 
 
 def build_cayley_menger_matrix(D: Tensor) -> Tensor:
-    """Build Cayley-Menger matrix from squared distance matrix.
-
-    Args:
-        D: Squared distance matrix [..., N, N] where N = n_vertices
-
-    Returns:
-        Cayley-Menger matrix [..., N+1, N+1]
-    """
+    """Build Cayley-Menger matrix from squared distance matrix."""
     batch_shape = D.shape[:-2]
     n_vertices = D.shape[-1]
     cm_size = n_vertices + 1
 
-    # Initialize with ones
+    # Symmetrize & zero diagonal for numerical stability
+    D_clean = 0.5 * (D + D.transpose(-2, -1))
+    diag_mask = torch.eye(n_vertices, dtype=torch.bool, device=D.device)
+    D_clean = D_clean.masked_fill(diag_mask, 0.0)
+
     cm = torch.ones(*batch_shape, cm_size, cm_size, dtype=D.dtype, device=D.device)
-
-    # Fill distance block
-    cm[..., 1:, 1:] = D
-
-    # Set top-left corner to zero
+    cm[..., 1:, 1:] = D_clean
     cm[..., 0, 0] = 0.0
-
     return cm
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 class CayleyMengerVolume(FormulaBase):
-    """Computes n-simplex volume from pairwise squared distances.
-
-    The core implementation of the Cayley-Menger determinant formula.
-    Supports batched computation and returns validation flags.
-
-    Args:
-        validate_input: Whether to validate distance matrix properties (default: True)
-        eps: Epsilon for numerical stability and degeneracy detection (default: 1e-10)
-    """
+    """Computes n-simplex volume from pairwise squared distances."""
 
     def __init__(self, validate_input: bool = True, eps: float = 1e-10):
         super().__init__("cayley_menger_volume", "f.cayley.volume")
@@ -110,55 +88,37 @@ class CayleyMengerVolume(FormulaBase):
         self.eps = eps
 
     def forward(self, D: Tensor) -> Dict[str, Tensor]:
-        """Compute volume from squared distance matrix.
-
-        Args:
-            D: Squared distance matrix [..., n_vertices, n_vertices]
-               Must be symmetric with zero diagonal
-
-        Returns:
-            Dictionary containing:
-                - volume: Computed volume
-                - volume_squared: V² before square root
-                - is_degenerate: Boolean flag for collapsed simplices
-                - determinant: Raw determinant value
-                - dimension: Simplex dimension n
-        """
-        # Validate input if requested
+        """Compute volume from squared distance matrix."""
         if self.validate_input:
             validate_distance_matrix(D, eps=self.eps)
 
-        # Extract dimensions
+        orig_dtype = D.dtype
         n_vertices = D.shape[-1]
-        n = n_vertices - 1  # simplex dimension
+        n = n_vertices - 1
 
-        # Build Cayley-Menger matrix
-        cm = build_cayley_menger_matrix(D)
-
-        # Compute determinant
+        # Compute determinant in float64 to support fp16/bf16 and prevent factorial overflow
+        cm = build_cayley_menger_matrix(D.to(torch.float64))
+        sign_det, logabsdet = torch.linalg.slogdet(cm)
         det = torch.linalg.det(cm)
 
-        # Apply volume formula: V² = (-1)^(n+1) / (2^n · (n!)²) · det(CM)
-        sign = (-1.0) ** (n + 1)
-        factorial_n = float(factorial(n))
-        denominator = (2.0 ** n) * (factorial_n ** 2)
+        expected_sign = (-1.0) ** (n + 1)
+        log_denom = n * math.log(2.0) + 2.0 * math.lgamma(n + 1)
 
-        vol_squared = sign * det / denominator
-
-        # Clamp small negative values (numerical errors)
-        vol_squared = torch.clamp(vol_squared, min=0.0)
-
-        # Compute final volume
+        valid_sign = (sign_det * expected_sign) > 0
+        log_vol_sq = logabsdet - log_denom
+        vol_squared = torch.where(
+            valid_sign,
+            torch.exp(log_vol_sq.clamp(min=-700.0, max=700.0)),
+            torch.zeros_like(log_vol_sq),
+        )
         volume = torch.sqrt(vol_squared)
-
-        # Detect degenerate simplices
         is_degenerate = vol_squared < self.eps
 
         return {
-            "volume": volume,
-            "volume_squared": vol_squared,
+            "volume": volume.to(orig_dtype),
+            "volume_squared": vol_squared.to(orig_dtype),
             "is_degenerate": is_degenerate,
-            "determinant": det,
+            "determinant": det.to(orig_dtype),
             "dimension": torch.tensor(n, dtype=torch.long, device=D.device)
         }
 
@@ -294,8 +254,9 @@ class CayleyMengerFromSimplex(FormulaBase):
         if X.ndim < 2:
             raise ValueError(f"Expected at least 2D tensor, got shape {X.shape}")
 
-        # Compute squared distance matrix
-        D_squared = torch.cdist(X, X, p=2) ** 2
+        # Compute squared distance matrix (upcast low-precision dtypes for cdist support)
+        X_calc = X.float() if X.dtype in (torch.float16, torch.bfloat16) else X
+        D_squared = torch.cdist(X_calc, X_calc, p=2) ** 2
 
         # Use expanded computation
         return self._computer.forward(D_squared)

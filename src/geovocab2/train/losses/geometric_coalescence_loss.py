@@ -138,11 +138,9 @@ class GeometricCoalescenceLoss(nn.Module):
         """
         lr_ratio = current_lr / (baseline_lr + self.eps)
 
-        # Quadratic increase (can be cubic for more aggressive)
-        lr_factor = lr_ratio ** self.weight_power
-
-        # Clamp to [0, 1] and interpolate
-        lr_factor = torch.clamp(torch.tensor(lr_factor), 0.0, 1.0).item()
+        # Scale smoothly from base_weight (at lr <= baseline_lr) toward max_weight during LR spikes
+        excess = max(0.0, lr_ratio - 1.0)
+        lr_factor = 1.0 - math.exp(-(excess ** self.weight_power))
         weight = self.base_weight + (self.max_weight - self.base_weight) * lr_factor
 
         return weight
@@ -309,26 +307,27 @@ class GeometricCoalescenceLoss(nn.Module):
         B, N, D = embeddings.shape
         num_samples = num_samples or self.num_simplex_samples
 
-        # Sample random simplices
-        # Each simplex needs k+1 vertices
-        simplex_indices = torch.randint(
-            0, N,
-            (B, num_samples, self.num_vertices),
-            device=embeddings.device
-        )  # [B, num_samples, k+1]
+        # Sample random simplices with distinct vertices (without replacement when possible)
+        if N >= self.num_vertices:
+            rand_scores = torch.rand(B, num_samples, N, device=embeddings.device)
+            simplex_indices = rand_scores.argsort(dim=-1)[..., :self.num_vertices]
+        else:
+            simplex_indices = torch.randint(
+                0, N,
+                (B, num_samples, self.num_vertices),
+                device=embeddings.device
+            )
 
-        # Gather vertices for each simplex
-        # [B, num_samples, k+1, D]
+        # Gather vertices for each simplex: [B, num_samples, k+1, D]
         simplex_vertices = torch.gather(
             embeddings.unsqueeze(1).expand(-1, num_samples, -1, -1),
             dim=2,
             index=simplex_indices.unsqueeze(-1).expand(-1, -1, -1, D)
         )
 
-        # Compute all pairwise edge lengths within each simplex
-        # [B, num_samples, k+1, 1, D] - [B, num_samples, 1, k+1, D]
+        # Compute all pairwise edge lengths with eps inside sqrt to prevent 0/0 NaN backward
         diff = simplex_vertices.unsqueeze(3) - simplex_vertices.unsqueeze(2)
-        edge_lengths = torch.norm(diff, p=2, dim=-1)  # [B, num_samples, k+1, k+1]
+        edge_lengths = torch.sqrt((diff ** 2).sum(dim=-1) + self.eps)
 
         # Extract upper triangular (unique edges)
         # For a k-simplex, we have (k+1 choose 2) = (k+1)*k/2 edges

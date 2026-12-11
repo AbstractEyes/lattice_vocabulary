@@ -108,11 +108,14 @@ class FactoryBase(ABC):
         arr = self.build_numpy(*args, dtype=np.float32, **kwargs)
         arr = np.ascontiguousarray(arr)
 
-        # Pinned transfer for async copy
-        cpu_tensor = torch.from_numpy(arr).pin_memory()
+        # Pinned transfer only when copying to CUDA on a CUDA-capable host
+        cpu_tensor = torch.from_numpy(arr)
+        is_cuda_target = str(device).startswith("cuda") and torch.cuda.is_available()
+        if is_cuda_target:
+            cpu_tensor = cpu_tensor.pin_memory()
 
         target_dtype = dtype or self._infer_torch_dtype(device)
-        return cpu_tensor.to(device=device, dtype=target_dtype, non_blocking=True)
+        return cpu_tensor.to(device=device, dtype=target_dtype, non_blocking=is_cuda_target)
 
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     # Unified build interface

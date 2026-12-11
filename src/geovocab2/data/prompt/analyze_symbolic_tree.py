@@ -15,7 +15,7 @@ import sys
 
 sys.path.insert(0, '/mnt/user-data/uploads')
 
-from bulk_caption_data import BulkCaptions
+from geovocab2.data.prompt.bulk_caption_data import BulkCaptions
 from collections import defaultdict
 import re
 

@@ -95,14 +95,14 @@ class PentachoronGeometricLoss(nn.Module):
         return uniformity
 
     def compute_gram_condition(self, vertices: torch.Tensor) -> torch.Tensor:
-        """Gram matrix conditioning."""
-        centered = vertices - vertices.mean(dim=0, keepdim=True)
-        gram = torch.mm(centered, centered.T)
+        """Gram matrix conditioning using 4x4 edge Gram matrix (full rank for 4-simplices)."""
+        edges = vertices[1:, :] - vertices[0:1, :]
+        gram = torch.mm(edges, edges.T)
 
         gram_trace = torch.diagonal(gram).sum()
-        gram_det = torch.linalg.det(gram)
+        gram_det = torch.linalg.det(gram).clamp(min=0.0)
 
-        condition = gram_det / gram_trace.clamp(min=1e-6)
+        condition = gram_det / (gram_trace / 4.0).clamp(min=1e-6).pow(4)
         penalty = F.relu(1.0 - condition)
 
         return penalty

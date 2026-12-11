@@ -88,16 +88,20 @@ class TrainSimpleClassifier(TrainEpoch):
         """
         Generate synthetic classification data.
 
-        Creates separable clusters with some noise for each class.
+        Creates separable clusters with some noise for each class,
+        sharing the same class centers across train, validation, and test splits.
         """
         # Set seed for reproducibility
-        np.random.seed(42)
+        rng = np.random.default_rng(42)
         torch.manual_seed(42)
 
-        # Generate synthetic data
-        X_train, y_train = self._generate_data(self.num_samples)
-        X_val, y_val = self._generate_data(self.num_samples // 5)
-        X_test, y_test = self._generate_data(self.num_samples // 5)
+        # Shared class centers across all splits
+        centers = rng.standard_normal((self.num_classes, self.num_features)) * 5.0
+
+        # Generate synthetic data from shared centers
+        X_train, y_train = self._generate_data(self.num_samples, centers=centers, rng=rng)
+        X_val, y_val = self._generate_data(self.num_samples // 5, centers=centers, rng=rng)
+        X_test, y_test = self._generate_data(self.num_samples // 5, centers=centers, rng=rng)
 
         # SUSPICIOUS: No normalization here...
         # Most people normalize their data before training, but maybe it's fine?
@@ -135,26 +139,29 @@ class TrainSimpleClassifier(TrainEpoch):
 
         return train_loader, val_loader, test_loader
 
-    def _generate_data(self, num_samples):
+    def _generate_data(self, num_samples, centers=None, rng=None):
         """
         Generate synthetic classification data.
 
         Creates clusters in feature space for each class.
         """
+        if rng is None:
+            rng = np.random.default_rng(42)
+        if centers is None:
+            centers = rng.standard_normal((self.num_classes, self.num_features)) * 5.0
+
         X = []
         y = []
 
         samples_per_class = num_samples // self.num_classes
 
         for class_idx in range(self.num_classes):
-            # Create cluster center
-            center = np.random.randn(self.num_features) * 5
+            center = centers[class_idx]
 
             # Generate samples around center with noise
-            class_samples = center + np.random.randn(
-                samples_per_class,
-                self.num_features
-            ) * 2  # Noise scale
+            class_samples = center + rng.standard_normal(
+                (samples_per_class, self.num_features)
+            ) * 2.0  # Noise scale
 
             X.append(class_samples)
             y.extend([class_idx] * samples_per_class)
@@ -163,7 +170,7 @@ class TrainSimpleClassifier(TrainEpoch):
         y = np.array(y)
 
         # Shuffle
-        indices = np.random.permutation(len(y))
+        indices = rng.permutation(len(y))
         X = X[indices]
         y = y[indices]
 
@@ -180,6 +187,8 @@ class TrainSimpleClassifier(TrainEpoch):
             Dictionary with loss and accuracy
         """
         data, labels = batch
+        data = data.to(self.device)
+        labels = labels.to(self.device)
 
         # Forward pass
         logits = self.model(data)

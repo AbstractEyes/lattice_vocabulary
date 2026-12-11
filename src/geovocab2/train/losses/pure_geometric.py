@@ -57,8 +57,9 @@ class PureGeometricLoss(nn.Module):
             incorrect_scores = compatibility_scores * mask
             repulsion_loss = (incorrect_scores).pow(2).sum(dim=1).mean()
 
-            # 3. MARGIN: Enforce minimum separation
-            max_incorrect = (compatibility_scores * mask).max(dim=1)[0]
+            # 3. MARGIN: Enforce minimum separation (mask correct class with -inf, not 0.0)
+            masked_scores = compatibility_scores.masked_fill(mask == 0, float('-inf'))
+            max_incorrect = masked_scores.max(dim=1)[0]
             margin_loss = F.relu(max_incorrect - correct_scores + self.margin).mean()
 
             # 4. SMOOTHNESS: Prevent collapse (keep scores in valid range)
@@ -196,7 +197,7 @@ class HierarchicalGeometricLoss(nn.Module):
         self.num_superclasses = num_superclasses
         self.subclasses_per_super = num_classes // num_superclasses
 
-        # Learnable hierarchy weights (NOT softmax)
+        # Learnable hierarchy log-weights (normalized to sum to 1 so neither can collapse to 0)
         self.coarse_weight = nn.Parameter(torch.tensor(0.3))
         self.fine_weight = nn.Parameter(torch.tensor(0.7))
 
@@ -205,6 +206,8 @@ class HierarchicalGeometricLoss(nn.Module):
         Pure hierarchical geometric loss - no probabilistic terms.
         """
         B = compatibility_scores.shape[0]
+        device = compatibility_scores.device
+        row_idx = torch.arange(B, device=device)
 
         # Map fine labels to superclasses
         superclass_labels = labels // self.subclasses_per_super
@@ -217,44 +220,39 @@ class HierarchicalGeometricLoss(nn.Module):
 
         # Standard case
         if mixed_labels is None:
-            # COARSE LEVEL: Superclass geometric distance
-            coarse_correct = superclass_scores[torch.arange(B), superclass_labels]
-
-            # Target: correct superclass sum should approach subclasses_per_super
-            # (if all 5 subclasses had score 1.0, sum would be 5.0)
-            coarse_target = float(self.subclasses_per_super)
-            coarse_loss = ((coarse_correct - coarse_target) / coarse_target).pow(2).mean()
+            # COARSE LEVEL: Since one fine subclass -> 1.0 and sibling subclasses -> 0.0,
+            # the consistent superclass sum target is 1.0 (not subclasses_per_super).
+            coarse_correct = superclass_scores[row_idx, superclass_labels]
+            coarse_loss = (coarse_correct - 1.0).pow(2).mean()
 
             # Other superclasses should be low
             coarse_mask = torch.ones_like(superclass_scores)
-            coarse_mask[torch.arange(B), superclass_labels] = 0
+            coarse_mask[row_idx, superclass_labels] = 0
             incorrect_coarse = superclass_scores * coarse_mask
             coarse_repulsion = incorrect_coarse.pow(2).sum(dim=1).mean()
 
             # FINE LEVEL: Subclass geometric distance
-            fine_correct = compatibility_scores[torch.arange(B), labels]
+            fine_correct = compatibility_scores[row_idx, labels]
             fine_loss = (1.0 - fine_correct).pow(2).mean()
 
             # Other subclasses in correct superclass should be low
-            superclass_idx = superclass_labels
             fine_mask = torch.zeros_like(compatibility_scores)
             for b in range(B):
-                super_idx = superclass_idx[b]
+                super_idx = superclass_labels[b]
                 start = super_idx * self.subclasses_per_super
                 end = start + self.subclasses_per_super
                 fine_mask[b, start:end] = 1.0
-            fine_mask[torch.arange(B), labels] = 0  # Exclude correct class
+            fine_mask[row_idx, labels] = 0
 
             incorrect_fine = compatibility_scores * fine_mask
             fine_repulsion = incorrect_fine.pow(2).sum(dim=1).mean()
 
-            # HIERARCHICAL CONSISTENCY: Fine score should contribute to coarse
-            # Geometric constraint: correct_fine ≤ correct_coarse (not strictly enforced)
-            consistency_loss = F.relu(fine_correct * 2 - coarse_correct).mean()
+            # HIERARCHICAL CONSISTENCY: fine_correct <= coarse_correct
+            consistency_loss = F.relu(fine_correct - coarse_correct).mean()
 
-            # Combine with learnable weights (sigmoid to keep positive)
-            w_coarse = torch.sigmoid(self.coarse_weight)
-            w_fine = torch.sigmoid(self.fine_weight)
+            # Constrained weights summing to 1.0 (prevents trivial weight collapse to 0)
+            weights = F.softmax(torch.stack([self.coarse_weight, self.fine_weight]), dim=0)
+            w_coarse, w_fine = weights[0], weights[1]
 
             total = (w_coarse * (coarse_loss + 0.3 * coarse_repulsion) +
                      w_fine * (fine_loss + 0.3 * fine_repulsion) +

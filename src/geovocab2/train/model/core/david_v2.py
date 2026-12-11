@@ -146,16 +146,16 @@ class CayleyChaosLoss(nn.Module):
         self.gram_weight = gram_weight
         self.use_sqrt_volume = use_sqrt_volume
 
-        # Pre-compute upper triangular indices for edge extraction (cached)
-        self.register_buffer('_triu_i', None)
-        self.register_buffer('_triu_j', None)
+        # Pre-compute upper triangular indices for edge extraction (non-persistent buffer)
+        indices = torch.triu_indices(5, 5, offset=1)
+        self.register_buffer('_triu_i', indices[0], persistent=False)
+        self.register_buffer('_triu_j', indices[1], persistent=False)
 
     def _get_triu_indices(self, device: torch.device):
         """Cache upper triangular indices for edge extraction."""
-        if self._triu_i is None or self._triu_i.device != device:
-            indices = torch.triu_indices(5, 5, offset=1, device=device)
-            self._triu_i = indices[0]
-            self._triu_j = indices[1]
+        if self._triu_i.device != device:
+            self._triu_i = self._triu_i.to(device)
+            self._triu_j = self._triu_j.to(device)
         return self._triu_i, self._triu_j
 
     def compute_cayley_menger_volume(self, X: torch.Tensor) -> torch.Tensor:
@@ -234,21 +234,14 @@ class CayleyChaosLoss(nn.Module):
         Returns:
             gram_penalty: [B] tensor of condition penalties
         """
-        # Center the vertices [B, 5, D]
-        centered = X - X.mean(dim=1, keepdim=True)
+        # Compute 4x4 edge Gram matrix (5x5 centered Gram has rank <= 4 => det == 0 identically)
+        edges = X[:, 1:, :] - X[:, 0:1, :]
+        gram = torch.bmm(edges, edges.transpose(1, 2))
 
-        # Compute Gram matrix [B, 5, 5]
-        gram = torch.bmm(centered, centered.transpose(1, 2))
-
-        # Trace (sum of eigenvalues) [B]
         gram_trace = torch.diagonal(gram, dim1=1, dim2=2).sum(dim=1)
+        gram_det = torch.linalg.det(gram).clamp(min=0.0)
 
-        # Determinant (product of eigenvalues) [B]
-        gram_det = torch.linalg.det(gram)
-
-        # Condition penalty: want det ≈ trace (well-conditioned)
-        # Penalize when det << trace (ill-conditioned)
-        condition = gram_det / gram_trace.clamp(min=1e-6)
+        condition = gram_det / (gram_trace / 4.0).clamp(min=1e-6).pow(4)
         gram_penalty = F.relu(1.0 - condition)
 
         return gram_penalty

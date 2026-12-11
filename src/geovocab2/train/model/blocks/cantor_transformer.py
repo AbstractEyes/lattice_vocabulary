@@ -11,7 +11,8 @@ from typing import Optional
 from dataclasses import dataclass
 
 from geovocab2.train.model.layers.attention.cantor_global import (
-    CantorGlobalAttention, CantorGlobalAttentionConfig
+    CantorAttention as CantorGlobalAttention,
+    CantorAttentionConfig as CantorGlobalAttentionConfig,
 )
 from geovocab2.train.model.positional.cantor import (
     CantorPositionEncoding, SimpleCantorPE
@@ -87,15 +88,11 @@ class CantorTransformerBlock(nn.Module):
             dim=config.dim,
             num_heads=config.num_heads,
             head_dim=config.head_dim,
-            depth=config.cantor_depth,
+            cantor_dimensions=max(2, min(5, int(config.cantor_depth))),
             max_seq_len=config.cantor_max_seq_len,
             local_window=config.cantor_local_window,
-            local_ratio=config.cantor_local_ratio,
-            medium_ratio=config.cantor_medium_ratio,
-            global_ratio=config.cantor_global_ratio,
             dropout=config.attention_dropout,
             causal=config.causal,
-            use_bias=config.use_bias,
             qkv_bias=config.use_bias,
             out_bias=config.use_bias,
         )

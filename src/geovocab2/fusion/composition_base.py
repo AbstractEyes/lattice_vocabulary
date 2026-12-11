@@ -159,7 +159,7 @@ class CompositionBase(ABC):
             if isinstance(data, np.ndarray):
                 return data.astype(dtype or np.float32, copy=False)
             else:
-                return data.cpu().numpy().astype(dtype or np.float32, copy=False)
+                return data.detach().cpu().numpy().astype(dtype or np.float32, copy=False)
 
         elif backend == "torch":
             if not HAS_TORCH:
@@ -227,7 +227,7 @@ class CompositionBase(ABC):
 
         # Convert back if needed
         if is_numpy:
-            return output.cpu().numpy()
+            return output.detach().cpu().numpy()
         else:
             return output
 
@@ -578,6 +578,114 @@ class CardinalAxesCompositor(CompositionBase):
             "normalization": self.normalization,
             "formulas": [f.name for f in self.formulas],
             "algorithm": "gram_schmidt_with_qr"
+        }
+
+
+def _ensure_token_list(tokens: Union[str, List[str]]) -> Tuple[List[str], bool]:
+    if isinstance(tokens, str):
+        return [tokens], True
+    return list(tokens), False
+
+
+CompositionBase._ensure_list = staticmethod(_ensure_token_list)
+
+
+class HashCompositor(CompositionBase):
+    """Deterministic hash-based vector compositor for arbitrary tokens."""
+
+    def __init__(self, dim: int, normalization: Optional[str] = "l1", formulas: Optional[List[FormulaBase]] = None):
+        super().__init__(dim, formulas)
+        self.normalization = normalization
+
+    def compose(
+        self,
+        tokens: Union[str, List[str]],
+        *,
+        backend: str = "numpy",
+        device: str = "cpu",
+        dtype: Optional[Any] = None,
+        **kwargs,
+    ) -> Union[np.ndarray, "torch.Tensor"]:
+        tokens_list, was_scalar = _ensure_token_list(tokens)
+        target_dtype = dtype or (np.float32 if backend == "numpy" else torch.float32)
+        np_dtype = np.float32 if backend != "numpy" else target_dtype
+        vectors = np.zeros((len(tokens_list), self.dim), dtype=np_dtype)
+        for i, tok in enumerate(tokens_list):
+            digest = hashlib.sha256(tok.encode("utf-8")).digest()
+            seed = int.from_bytes(digest[:8], "little", signed=False) % (2**32 - 1)
+            rng = np.random.default_rng(seed)
+            vec = rng.standard_normal(self.dim).astype(np_dtype)
+            if self.normalization == "l1":
+                vec = vec / (np.abs(vec).sum() + 1e-8)
+            elif self.normalization == "l2":
+                vec = vec / (np.linalg.norm(vec) + 1e-8)
+            vectors[i] = vec
+        out = vectors[0] if was_scalar else vectors
+        if backend == "torch" and HAS_TORCH:
+            return torch.as_tensor(out, device=device, dtype=target_dtype)
+        return out
+
+    def info(self) -> Dict[str, Any]:
+        return {"type": "hash_compositor", "dim": self.dim, "normalization": self.normalization}
+
+
+class CharacterCompositor(CompositionBase):
+    """Character-level pooling compositor backed by a character embedding dictionary."""
+
+    def __init__(
+        self,
+        dim: int,
+        char_vocab: Dict[str, np.ndarray],
+        pool_method: str = "mean",
+        normalization: Optional[str] = "l1",
+        formulas: Optional[List[FormulaBase]] = None,
+    ):
+        super().__init__(dim, formulas)
+        self.char_vocab = char_vocab
+        self.pool_method = pool_method
+        self.normalization = normalization
+
+    def compose(
+        self,
+        tokens: Union[str, List[str]],
+        *,
+        backend: str = "numpy",
+        device: str = "cpu",
+        dtype: Optional[Any] = None,
+        **kwargs,
+    ) -> Union[np.ndarray, "torch.Tensor"]:
+        tokens_list, was_scalar = _ensure_token_list(tokens)
+        target_dtype = dtype or (np.float32 if backend == "numpy" else torch.float32)
+        np_dtype = np.float32 if backend != "numpy" else target_dtype
+        vectors = np.zeros((len(tokens_list), self.dim), dtype=np_dtype)
+        for i, tok in enumerate(tokens_list):
+            char_vecs = [self.char_vocab[c] for c in tok.lower() if c in self.char_vocab]
+            if not char_vecs:
+                vec = np.zeros(self.dim, dtype=np_dtype)
+            else:
+                mat = np.stack(char_vecs, axis=0)
+                if self.pool_method == "max":
+                    vec = mat.max(axis=0)
+                elif self.pool_method == "sum":
+                    vec = mat.sum(axis=0)
+                else:
+                    vec = mat.mean(axis=0)
+            if self.normalization == "l1":
+                vec = vec / (np.abs(vec).sum() + 1e-8)
+            elif self.normalization == "l2":
+                vec = vec / (np.linalg.norm(vec) + 1e-8)
+            vectors[i] = vec.astype(np_dtype)
+        out = vectors[0] if was_scalar else vectors
+        if backend == "torch" and HAS_TORCH:
+            return torch.as_tensor(out, device=device, dtype=target_dtype)
+        return out
+
+    def info(self) -> Dict[str, Any]:
+        return {
+            "type": "character_compositor",
+            "dim": self.dim,
+            "pool_method": self.pool_method,
+            "normalization": self.normalization,
         }
 
 

@@ -23,7 +23,7 @@ License: MIT
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, Union
 import math
 
 
@@ -208,9 +208,17 @@ class GeometricClassificationLoss(nn.Module):
             loss: Hierarchical alignment loss
         """
         batch_size = pe_features.shape[0]
+        feat_dim = pe_features.shape[-1]
+
+        if feat_dim != levels * features_per_level:
+            if feat_dim % features_per_level == 0 and feat_dim >= features_per_level:
+                levels = feat_dim // features_per_level
+            else:
+                levels = feat_dim
+                features_per_level = 1
 
         # Reshape to per-level: [B, levels, features_per_level]
-        pe_levels = pe_features.view(batch_size, levels, features_per_level)
+        pe_levels = pe_features.reshape(batch_size, levels, features_per_level)
 
         # Extract bit features (first feature of each level)
         bits = pe_levels[:, :, 0]  # [B, levels]
@@ -250,7 +258,7 @@ class GeometricClassificationLoss(nn.Module):
             pe_features: torch.Tensor,
             simplex_vertices: torch.Tensor,
             return_components: bool = False
-    ) -> torch.Tensor | Dict[str, torch.Tensor]:
+    ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         """
         Compute full geometric classification loss.
 
@@ -350,59 +358,37 @@ class ContrastiveGeometricLoss(nn.Module):
         batch_size = embeddings.shape[0]
         device = embeddings.device
 
-        # Normalize embeddings
-        embeddings = F.normalize(embeddings, p=2, dim=-1)
+        emb_f32 = F.normalize(embeddings.float(), p=2, dim=-1)
+        sim_matrix = torch.matmul(emb_f32, emb_f32.T) / max(self.temperature, 1e-6)
 
-        # Compute similarity matrix
-        sim_matrix = torch.matmul(embeddings, embeddings.T) / self.temperature  # [B, B]
-
-        # Compute Cantor distances
         cantor_dists = torch.abs(
-            cantor_measures.unsqueeze(0) - cantor_measures.unsqueeze(1)
-        )  # [B, B]
+            cantor_measures.float().unsqueeze(0) - cantor_measures.float().unsqueeze(1)
+        )
 
-        # Compute volume similarities
-        centroids = simplex_vertices.mean(dim=1)  # [B, dim]
-        spreads = torch.norm(simplex_vertices - centroids.unsqueeze(1), dim=-1).mean(dim=-1)  # [B]
-        volume_dists = torch.abs(spreads.unsqueeze(0) - spreads.unsqueeze(1))  # [B, B]
+        centroids = simplex_vertices.float().mean(dim=1)
+        spreads = torch.norm(simplex_vertices.float() - centroids.unsqueeze(1), dim=-1).mean(dim=-1)
+        volume_dists = torch.abs(spreads.unsqueeze(0) - spreads.unsqueeze(1))
 
-        # Define geometric positives:
-        # Samples are positive if they have similar Cantor measures AND volumes
         geo_positives = (
                 (cantor_dists < self.cantor_threshold) &
                 (volume_dists < self.volume_threshold)
-        ).float()  # [B, B]
+        )
 
-        # Mask out self-comparisons
-        mask = torch.eye(batch_size, device=device)
-        geo_positives = geo_positives * (1 - mask)
+        eye_mask = torch.eye(batch_size, dtype=torch.bool, device=device)
+        geo_positives = geo_positives & (~eye_mask)
 
-        # Compute contrastive loss
-        # For each sample, pull positives closer, push negatives away
+        neg_inf = torch.tensor(float('-inf'), device=device, dtype=torch.float32)
+        all_logits = torch.where(eye_mask, neg_inf, sim_matrix)
+        log_denom = torch.logsumexp(all_logits, dim=1)
 
-        # Numerator: sum of similarities to geometric positives
-        exp_sim = torch.exp(sim_matrix)  # [B, B]
-        pos_sum = (exp_sim * geo_positives).sum(dim=1)  # [B]
+        has_positives = geo_positives.any(dim=1)
+        if has_positives.any():
+            pos_logits = torch.where(geo_positives, sim_matrix, neg_inf)
+            log_num = torch.logsumexp(pos_logits[has_positives], dim=1)
+            loss = -(log_num - log_denom[has_positives]).mean()
+            return loss.to(dtype=embeddings.dtype)
 
-        # Denominator: sum over all non-self samples
-        neg_mask = 1 - mask
-        all_sum = (exp_sim * neg_mask).sum(dim=1)  # [B]
-
-        # Avoid division by zero
-        pos_sum = pos_sum.clamp(min=1e-8)
-        all_sum = all_sum.clamp(min=1e-8)
-
-        # Loss: -log(positive_similarity / all_similarity)
-        loss = -torch.log(pos_sum / all_sum)
-
-        # Only compute loss for samples that have positives
-        has_positives = geo_positives.sum(dim=1) > 0
-        if has_positives.sum() > 0:
-            loss = loss[has_positives].mean()
-        else:
-            loss = torch.tensor(0.0, device=device)
-
-        return loss
+        return embeddings.sum() * 0.0
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

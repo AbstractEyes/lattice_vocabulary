@@ -8,7 +8,11 @@ from typing import List, Dict, Union, Optional, Tuple, Callable, Any
 
 import numpy as np
 import torch
-from datasets import load_dataset
+
+try:
+    from datasets import load_dataset
+except ImportError:
+    load_dataset = None
 
 from .geometric_vocab import GeometricVocab
 
@@ -82,6 +86,10 @@ class PretrainedGeometricVocab(GeometricVocab):
                 return  # early exit with pooled maps built
 
         # ---------- load split (columnar, minimal columns) ----------
+        if load_dataset is None:
+            raise ImportError(
+                "datasets is required to load PretrainedGeometricVocab from HuggingFace Hub."
+            )
         ds = load_dataset(self.repo_id, split=split)
         have = set(ds.column_names)
         wanted = ["token_id", "token", "crystal", "volume"]

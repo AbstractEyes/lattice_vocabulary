@@ -273,9 +273,9 @@ class DeterministicCrystalInflator(nn.Module):
             torch.roll(centers, shifts=11, dims=-1) + centers,        # Roll 11 + center
         ][:V], dim=-2)  # [batch, seq_len, V, D]
 
-        # L1 row normalization
-        l1_norms = proposals.abs().sum(dim=-1, keepdim=True) + 1e-8
-        Q = proposals / l1_norms
+        # L2 row normalization for proper Euclidean Gram-Schmidt
+        l2_norms = proposals.norm(dim=-1, keepdim=True) + 1e-8
+        Q = proposals / l2_norms
 
         # Gram-Schmidt orthogonalization (build new tensor to avoid in-place issues)
         Q_orthogonal = []
@@ -283,27 +283,26 @@ class DeterministicCrystalInflator(nn.Module):
         for i in range(V):
             q_i = Q[..., i, :]  # [batch, seq_len, D]
 
-            # Project out all previous vectors
+            # Project out all previous orthonormal vectors
             for j in range(len(Q_orthogonal)):
                 q_j = Q_orthogonal[j]
                 dot = (q_i * q_j).sum(dim=-1, keepdim=True)
                 q_i = q_i - dot * q_j
 
-            # L1 normalize
-            l1 = q_i.abs().sum(dim=-1, keepdim=True) + 1e-8
-            q_i = q_i / l1
+            # L2 normalize to unit length
+            l2 = q_i.norm(dim=-1, keepdim=True) + 1e-8
+            q_i = q_i / l2
 
             Q_orthogonal.append(q_i)
 
         # Stack back to [batch, seq_len, V, D]
         Q = torch.stack(Q_orthogonal, dim=-2)
 
-        # Apply gamma scaling and add to center
-        gamma = self.gamma.view(1, 1, V, 1)  # Broadcast shape
-        crystals = centers.unsqueeze(-2) + gamma * Q
-
-        # Mean-center
-        crystals = crystals - crystals.mean(dim=-2, keepdim=True)
+        # Apply gamma scaling and mean-center ONLY the simplex offsets so crystals.mean(dim=-2) == centers
+        gamma = self.gamma.view(1, 1, V, 1)
+        offsets = gamma * Q
+        offsets = offsets - offsets.mean(dim=-2, keepdim=True)
+        crystals = centers.unsqueeze(-2) + offsets
 
         return crystals
 
@@ -434,13 +433,14 @@ class GeometricTransformerLayer(nn.Module):
         Returns:
             crystals: [batch, seq_len, V, D]
         """
-        # Self-attention with pre-norm
+        # Self-attention with pre-norm (avoid double residual since attention returns normed_crystals + delta)
         pooled = crystals.mean(dim=-2)  # [batch, seq_len, D]
         normed_pooled = self.attention_norm(pooled)
         normed_crystals = crystals - pooled.unsqueeze(-2) + normed_pooled.unsqueeze(-2)
 
         attention_output = self.attention(normed_crystals, attention_mask)
-        crystals = crystals + attention_output
+        attn_delta = attention_output - normed_crystals
+        crystals = crystals + attn_delta
 
         # Feed-forward with pre-norm
         pooled = crystals.mean(dim=-2)

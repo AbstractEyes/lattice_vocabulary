@@ -18,31 +18,53 @@ import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, OneCycleLR
-from transformers import (
-    CLIPTextModel,
-    CLIPTokenizer,
-    CLIPTextModelWithProjection,
-    T5EncoderModel,
-    T5Tokenizer
-)
-from huggingface_hub import HfApi, hf_hub_download, create_repo, upload_file
-from tqdm.auto import tqdm
-import wandb
 import os
 import json
 from pathlib import Path
-from typing import Optional, Dict, List, Tuple
+from typing import Optional, Dict, List, Tuple, Any
 from dataclasses import dataclass, asdict
-import requests
 import random
 from collections import Counter
 import shutil
 
-from geovocab2.train.model.vae.vae_lyra import (
+try:
+    from transformers import (
+        CLIPTextModel,
+        CLIPTokenizer,
+        CLIPTextModelWithProjection,
+        T5EncoderModel,
+        T5Tokenizer,
+    )
+except ImportError:
+    CLIPTextModel = CLIPTokenizer = CLIPTextModelWithProjection = Any
+    T5EncoderModel = T5Tokenizer = Any
+
+try:
+    from huggingface_hub import HfApi, hf_hub_download, create_repo, upload_file
+except ImportError:
+    HfApi = hf_hub_download = create_repo = upload_file = None
+
+try:
+    from tqdm.auto import tqdm
+except ImportError:
+    def tqdm(iterable, *args, **kwargs):
+        return iterable
+
+try:
+    import wandb
+except ImportError:
+    wandb = None
+
+try:
+    import requests
+except ImportError:
+    requests = None
+
+from geovocab2.train.model.vae.vae_lyra_v2 import (
     MultiModalVAE,
     MultiModalVAEConfig,
     MultiModalVAELoss,
-    FusionStrategy
+    FusionStrategy,
 )
 from geovocab2.data.prompt.symbolic_tree import SynthesisSystem
 
@@ -266,7 +288,7 @@ class VAELyraTrainer:
             torch.cuda.manual_seed_all(config.seed)
 
         # HuggingFace API
-        self.hf_api = HfApi()
+        self.hf_api = HfApi() if HfApi is not None else None
         self._init_hf_repo()
 
         print("🎵 Initializing VAE Lyra (Adaptive Cantor Edition)...")
@@ -299,7 +321,11 @@ class VAELyraTrainer:
         if self.scheduler is None and config.use_scheduler:
             self.scheduler = self._build_scheduler()
 
-        self.scaler = torch.amp.GradScaler('cuda') if config.mixed_precision else None
+        self.scaler = (
+            torch.amp.GradScaler('cuda')
+            if (config.mixed_precision and self.device.type == 'cuda')
+            else None
+        )
 
         Path(config.checkpoint_dir).mkdir(parents=True, exist_ok=True)
 
@@ -310,7 +336,7 @@ class VAELyraTrainer:
         self.used_prompts = []
         self.prompt_sources = []
 
-        if config.use_wandb:
+        if config.use_wandb and wandb is not None:
             wandb.init(
                 project=config.wandb_project,
                 entity=config.wandb_entity,
@@ -321,7 +347,7 @@ class VAELyraTrainer:
 
     def _init_hf_repo(self):
         """Initialize HuggingFace repository."""
-        if not self.config.push_to_hub:
+        if not self.config.push_to_hub or create_repo is None:
             return
 
         try:
@@ -338,6 +364,8 @@ class VAELyraTrainer:
 
     def _try_load_from_hub(self) -> bool:
         """Try to load the latest model from HuggingFace Hub."""
+        if hf_hub_download is None:
+            return False
         try:
             print(f"🔍 Checking for existing model on HF: {self.config.hf_repo}")
 
@@ -349,31 +377,36 @@ class VAELyraTrainer:
                     repo_type="model"
                 )
 
-                checkpoint = torch.load(model_path, map_location=self.device)
+                checkpoint = torch.load(model_path, map_location=self.device, weights_only=True)
 
-                # Build model and load state
-                self.model = self._build_model()
-                self.model.load_state_dict(checkpoint['model_state_dict'])
+                # Build into locals first so a load failure never leaves self partially initialized
+                model = self._build_model()
+                model.load_state_dict(checkpoint['model_state_dict'])
 
-                # Load optimizer
-                self.optimizer = self._build_optimizer()
+                self.model = model
+                optimizer = self._build_optimizer()
                 if 'optimizer_state_dict' in checkpoint:
-                    self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+                    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
 
-                # Load training state
+                scheduler = None
+                self.optimizer = optimizer
+                if 'scheduler_state_dict' in checkpoint and self.config.use_scheduler:
+                    scheduler = self._build_scheduler()
+                    if scheduler is not None:
+                        scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+
+                self.scheduler = scheduler
                 self.global_step = checkpoint.get('global_step', 0)
                 self.epoch = checkpoint.get('epoch', 0)
                 self.best_loss = checkpoint.get('best_loss', float('inf'))
-
-                # Load scheduler if exists
-                if 'scheduler_state_dict' in checkpoint and self.config.use_scheduler:
-                    self.scheduler = self._build_scheduler()
-                    self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
 
                 print(f"✓ Resumed from step {self.global_step}, epoch {self.epoch}")
                 return True
 
             except Exception as e:
+                for attr in ('model', 'optimizer', 'scheduler'):
+                    if hasattr(self, attr):
+                        delattr(self, attr)
                 print(f"   No existing model found: {e}")
                 return False
 
@@ -383,7 +416,7 @@ class VAELyraTrainer:
 
     def _push_to_hub(self, is_best: bool = False):
         """Push current model to HuggingFace Hub."""
-        if not self.config.push_to_hub:
+        if not self.config.push_to_hub or self.hf_api is None:
             return
 
         try:
@@ -731,11 +764,16 @@ recons, mu, logvar, per_mod_mus = model(inputs, target_modalities=["clip_l", "cl
         """Load LAION flavors from clip-interrogator."""
         print("Loading LAION flavors...")
         try:
+            if requests is None:
+                raise ImportError("requests is not installed")
             r = requests.get(
                 "https://raw.githubusercontent.com/pharmapsychotic/clip-interrogator/main/clip_interrogator/data/flavors.txt",
                 timeout=30
             )
+            r.raise_for_status()
             flavors = [line.strip() for line in r.text.split('\n') if line.strip()]
+            if not flavors:
+                raise ValueError("Empty flavors response")
             print(f"✓ Loaded {len(flavors):,} LAION flavors")
             return flavors
         except Exception as e:
@@ -850,7 +888,7 @@ recons, mu, logvar, per_mod_mus = model(inputs, target_modalities=["clip_l", "cl
             batch_size=self.config.batch_size,
             shuffle=True,
             num_workers=self.config.num_workers,
-            pin_memory=True
+            pin_memory=(self.device.type == 'cuda')
         )
 
         # Initialize OneCycle scheduler if needed
@@ -970,16 +1008,17 @@ recons, mu, logvar, per_mod_mus = model(inputs, target_modalities=["clip_l", "cl
                     epoch_metrics[k] = []
                 epoch_metrics[k].append(v)
 
-            pbar.set_postfix({
-                'loss': f"{metrics['total']:.4f}",
-                'r_l': f"{metrics.get('recon_clip_l', 0):.4f}",
-                'r_g': f"{metrics.get('recon_clip_g', 0):.4f}",
-                'kl': f"{metrics['kl']:.4f}",
-                'α_l': f"{metrics.get('alpha_clip_l', 0):.3f}",
-                'β': f"{metrics['kl_beta']:.3f}"
-            })
+            if hasattr(pbar, 'set_postfix'):
+                pbar.set_postfix({
+                    'loss': f"{metrics['total']:.4f}",
+                    'r_l': f"{metrics.get('recon_clip_l', 0):.4f}",
+                    'r_g': f"{metrics.get('recon_clip_g', 0):.4f}",
+                    'kl': f"{metrics['kl']:.4f}",
+                    'α_l': f"{metrics.get('alpha_clip_l', 0):.3f}",
+                    'β': f"{metrics['kl_beta']:.3f}"
+                })
 
-            if self.config.use_wandb and self.global_step % self.config.log_every == 0:
+            if self.config.use_wandb and wandb is not None and self.global_step % self.config.log_every == 0:
                 wandb.log({
                     **{f'train/{k}': v for k, v in metrics.items()},
                     'train/lr': self.optimizer.param_groups[0]['lr'],
@@ -1055,7 +1094,7 @@ recons, mu, logvar, per_mod_mus = model(inputs, target_modalities=["clip_l", "cl
         print("\n✨ Training complete!")
         print(f"📤 Final model at: https://huggingface.co/{self.config.hf_repo}")
 
-        if self.config.use_wandb:
+        if self.config.use_wandb and wandb is not None:
             wandb.finish()
 
     def save_checkpoint(self, best: bool = False):
@@ -1105,7 +1144,7 @@ recons, mu, logvar, per_mod_mus = model(inputs, target_modalities=["clip_l", "cl
 
     def load_checkpoint(self, path: str):
         """Load model from checkpoint."""
-        checkpoint = torch.load(path, map_location=self.device)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
 
         self.model.load_state_dict(checkpoint['model_state_dict'])
         self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
@@ -1229,7 +1268,7 @@ def load_lyra_from_hub(
     )
 
     # Load model
-    checkpoint = torch.load(model_path, map_location=device)
+    checkpoint = torch.load(model_path, map_location=device, weights_only=True)
     model = MultiModalVAE(vae_config)
     model.load_state_dict(checkpoint['model_state_dict'])
     model.to(device)

@@ -256,77 +256,59 @@ class TopologicalPentachoronLoss(nn.Module):
         # Compute determinant
         det = torch.linalg.det(CM)
 
-        # Volume
-        volume = torch.sqrt(torch.abs(det) / (16 * 24))
+        # Volume for 4-simplex: V^2 = -det(CM) / (2^4 * (4!)^2) = -det(CM) / 9216
+        volume = torch.sqrt((-det / 9216.0).clamp(min=0.0) + 1e-12)
 
         return volume
 
     def _persistent_homology_loss(self, vertices):
         """
-        Compute persistent homology and penalize unexpected holes.
-
-        For a 4-simplex:
-        - Should have no 1-cycles (β_1 = 0)
-        - Should have no 2-cycles (β_2 = 0)
-        - Should have no 3-cycles (β_3 = 0)
+        Compute persistent homology proxy and penalize unexpected 1-cycles per batch item.
         """
         B, V, D = vertices.shape
-
-        # Build distance matrix
         distances = torch.cdist(vertices, vertices)
+        persistence_loss = vertices.sum() * 0.0
 
-        # Rips complex construction (simplified)
-        # At each scale ε, connect vertices if distance < ε
-
-        persistence_loss = torch.tensor(0.0, device=vertices.device)
-
-        # Sample different scales
-        max_dist = distances.max()
+        max_dist = distances.detach().max()
         epsilons = torch.linspace(0, max_dist, 10, device=vertices.device)
 
         for eps in epsilons:
-            # Adjacency matrix at this scale
             adj = (distances < eps).float()
+            # Zero diagonal so self-loops are excluded
+            eye = torch.eye(V, device=vertices.device).unsqueeze(0)
+            adj = adj * (1.0 - eye)
 
-            # Count connected components (β_0)
-            # Should start at 5 (all separate) and end at 1 (all connected)
-            components = self._count_connected_components(adj)
-
-            # Penalize if we ever have cycles (β_1 > 0)
-            # Simplified: check if graph has cycles
-            n_edges = adj.sum() / 2  # Undirected
-            expected_edges = components + (V - components)  # Tree has V-1 edges per component
-
-            if n_edges > expected_edges:
-                # Has cycles! Penalize
-                cycle_penalty = n_edges - expected_edges
-                persistence_loss += cycle_penalty
+            batch_cycle_penalty = vertices.sum() * 0.0
+            for b in range(B):
+                components = self._count_connected_components(adj[b])
+                n_edges = adj[b].sum() / 2.0
+                # Maximum acyclic edges in a forest on V vertices with c components is V - c
+                max_tree_edges = float(V - components)
+                batch_cycle_penalty = batch_cycle_penalty + F.relu(n_edges - max_tree_edges)
+            persistence_loss = persistence_loss + (batch_cycle_penalty / max(1, B))
 
         return persistence_loss / len(epsilons)
 
     def _count_connected_components(self, adj):
-        """Count connected components in graph."""
-        # Simple DFS/BFS to count components
-        # (Simplified - in practice use proper graph algorithm)
-        n = adj.shape[1]
-        visited = torch.zeros(n, dtype=torch.bool, device=adj.device)
+        """Count connected components in a single [V, V] adjacency matrix."""
+        if adj.ndim == 3:
+            adj = adj[0]
+        n = adj.shape[0]
+        visited = [False] * n
         components = 0
 
         for i in range(n):
             if not visited[i]:
-                # BFS from i
                 queue = [i]
                 visited[i] = True
-
                 while queue:
                     node = queue.pop(0)
                     neighbors = torch.where(adj[node] > 0)[0]
-
                     for neighbor in neighbors:
-                        if not visited[neighbor]:
-                            visited[neighbor] = True
-                            queue.append(neighbor.item())
-
+                        nb = int(neighbor.item())
+                        if not visited[nb]:
+                            visited[nb] = True
+                            queue.append(nb)
                 components += 1
 
         return components
@@ -341,25 +323,24 @@ class GeometricVAELoss(nn.Module):
             self,
             scales=[512, 4096, 8192, 16384],
             cantor_depth=8,
-            use_lpips=True
+            use_lpips=False
     ):
         super().__init__()
         self.scales = scales
 
-        # Perceptual loss (like SD VAE)
         if use_lpips:
-            import lpips
-            self.lpips_model = lpips.LPIPS(net='vgg')
+            try:
+                import lpips
+                self.lpips_model = lpips.LPIPS(net='vgg')
+            except ImportError:
+                self.lpips_model = None
         else:
             self.lpips_model = None
 
-        # Cantor dust loss
         self.cantor_loss_fn = CantorDustLoss(
             depth=cantor_depth,
             num_scales=len(scales)
         )
-
-        # Topological loss
         self.topo_loss_fn = TopologicalPentachoronLoss()
 
     def forward(
@@ -370,97 +351,57 @@ class GeometricVAELoss(nn.Module):
             latent_positions,
             discriminator=None
     ):
-        """
-        Complete geometric VAE loss.
-
-        Args:
-            image: [B, 3, H, W] - original image
-            reconstructed: [B, 3, H, W] - reconstructed image
-            vertices_dict: {scale: [B, 5, scale_dim]} - pentachora per scale
-            latent_positions: [B, num_scales] - position in [0,1] for each scale
-            discriminator: Optional GAN discriminator
-
-        Returns:
-            total_loss, loss_dict
-        """
         B = image.shape[0]
 
-        # 1. Reconstruction loss (perceptual)
         if self.lpips_model is not None:
             recon_loss = self.lpips_model(image, reconstructed).mean()
         else:
             recon_loss = F.mse_loss(image, reconstructed)
 
-        # 2. Cantor dust loss (latents lie on Cantor set)
-        cantor_loss = self.cantor_loss_fn(latent_positions)
+        cantor_loss = self.cantor_loss_fn(latent_positions).mean()
 
-        # 3. Topological loss (pentachora are valid 4-simplices)
-        topo_loss = torch.tensor(0.0, device=image.device)
+        topo_loss = image.sum() * 0.0
         for scale, vertices in vertices_dict.items():
-            topo_loss += self.topo_loss_fn(vertices)
-        topo_loss /= len(vertices_dict)
+            topo_loss = topo_loss + self.topo_loss_fn(vertices).mean()
+        topo_loss = topo_loss / max(1, len(vertices_dict))
 
-        # 4. Multi-scale consistency (0.29514 volume?)
-        volume_consistency_loss = torch.tensor(0.0, device=image.device)
+        volume_consistency_loss = image.sum() * 0.0
         volumes = []
         for scale, vertices in vertices_dict.items():
             vol = self.topo_loss_fn._compute_volume(vertices)
             volumes.append(vol)
 
         if len(volumes) > 1:
-            # All scales should have similar volume (normalized)
-            volumes_tensor = torch.stack(volumes, dim=1)  # [B, num_scales]
+            volumes_tensor = torch.stack(volumes, dim=1)
             volume_std = volumes_tensor.std(dim=1).mean()
-            volume_consistency_loss = volume_std
-
-            # Penalize deviation from magic constant
             target_volume = 0.29514
             volume_target_loss = ((volumes_tensor.mean(dim=1) - target_volume) ** 2).mean()
-            volume_consistency_loss += volume_target_loss
+            volume_consistency_loss = volume_std + volume_target_loss
 
-        # 5. Adversarial loss (optional, like SD VAE)
-        adversarial_loss = torch.tensor(0.0, device=image.device)
+        adversarial_loss = image.sum() * 0.0
         if discriminator is not None:
             fake_pred = discriminator(reconstructed)
             adversarial_loss = -fake_pred.mean()
 
-        # 6. Geometric consistency
-        # Vertices at different scales should respect geometric relationships
-        geometric_consistency_loss = torch.tensor(0.0, device=image.device)
-
+        geometric_consistency_loss = image.sum() * 0.0
         if len(vertices_dict) > 1:
             scale_list = sorted(vertices_dict.keys())
             for i in range(len(scale_list) - 1):
                 scale_a = scale_list[i]
                 scale_b = scale_list[i + 1]
+                dist_a = torch.cdist(vertices_dict[scale_a], vertices_dict[scale_a])
+                dist_b = torch.cdist(vertices_dict[scale_b], vertices_dict[scale_b])
+                dist_a_norm = dist_a / (dist_a.mean(dim=(1, 2), keepdim=True) + 1e-8)
+                dist_b_norm = dist_b / (dist_b.mean(dim=(1, 2), keepdim=True) + 1e-8)
+                geometric_consistency_loss = geometric_consistency_loss + F.mse_loss(dist_a_norm, dist_b_norm)
 
-                # Extract intrinsic properties
-                dist_a = torch.cdist(
-                    vertices_dict[scale_a],
-                    vertices_dict[scale_a]
-                )  # [B, 5, 5]
-
-                dist_b = torch.cdist(
-                    vertices_dict[scale_b],
-                    vertices_dict[scale_b]
-                )  # [B, 5, 5]
-
-                # Distances should be correlated (similar geometric structure)
-                # Normalize by scale
-                dist_a_norm = dist_a / dist_a.mean(dim=(1, 2), keepdim=True)
-                dist_b_norm = dist_b / dist_b.mean(dim=(1, 2), keepdim=True)
-
-                consistency = F.mse_loss(dist_a_norm, dist_b_norm)
-                geometric_consistency_loss += consistency
-
-        # Weighted combination
         total_loss = (
-                1.0 * recon_loss +  # High quality reconstruction
-                0.5 * adversarial_loss +  # Sharp details
-                0.1 * cantor_loss +  # Fractal structure
-                0.1 * topo_loss +  # Valid topology
-                0.05 * volume_consistency_loss +  # Multi-scale consistency
-                0.05 * geometric_consistency_loss  # Cross-scale geometry
+                1.0 * recon_loss +
+                0.5 * adversarial_loss +
+                0.1 * cantor_loss +
+                0.1 * topo_loss +
+                0.05 * volume_consistency_loss +
+                0.05 * geometric_consistency_loss
         )
 
         loss_dict = {
@@ -476,6 +417,25 @@ class GeometricVAELoss(nn.Module):
         return total_loss, loss_dict
 
 
+class CantorScaleFusion(nn.Module):
+    """Multi-scale feature fusion projecting per-scale pentachoron centroids into a unified latent."""
+
+    def __init__(self, feature_dim: int, scales: list, num_heads: int = 8, cantor_depth: int = 8):
+        super().__init__()
+        self.feature_dim = feature_dim
+        self.scales = scales
+        self.scale_projs = nn.ModuleList([nn.Linear(s, feature_dim) for s in scales])
+        self.base_proj = nn.Linear(1024, feature_dim)
+        self.weights = nn.Parameter(torch.ones(len(scales)))
+
+    def forward(self, features: torch.Tensor, scale_features: list) -> torch.Tensor:
+        w = F.softmax(self.weights, dim=0)
+        fused = self.base_proj(features)
+        for i, (proj, sf) in enumerate(zip(self.scale_projs, scale_features)):
+            fused = fused + w[i] * proj(sf)
+        return fused
+
+
 class CantorTopologicalVAE(nn.Module):
     """
     VAE with Cantor dust structure and topological pentachoron constraints.
@@ -483,134 +443,102 @@ class CantorTopologicalVAE(nn.Module):
 
     def __init__(
             self,
-            scales=[512, 4096, 8192, 16384],
+            scales=[64, 128],
             input_channels=3,
-            image_size=512
+            image_size=64
     ):
         super().__init__()
-        self.scales = scales
-        self.num_scales = len(scales)
+        self.scales = list(scales)
+        self.num_scales = len(self.scales)
+        self.input_channels = input_channels
+        self.image_size = image_size
+        self.latent_dim = max(self.scales)
 
-        # Image encoder (shared)
         self.image_encoder = self._build_encoder(input_channels)
 
-        # Per-scale pentachoron extractors
         self.pentachoron_extractors = nn.ModuleDict({
             str(scale): nn.Sequential(
                 nn.Linear(1024, scale * 2),
                 nn.LayerNorm(scale * 2),
                 nn.GELU(),
-                nn.Linear(scale * 2, 5 * scale)  # 5 vertices
+                nn.Linear(scale * 2, 5 * scale)
             )
-            for scale in scales
+            for scale in self.scales
         })
 
-        # Latent position predictor (where in [0,1] for each scale)
         self.position_predictor = nn.Sequential(
             nn.Linear(1024, 256),
             nn.GELU(),
             nn.Linear(256, self.num_scales),
-            nn.Sigmoid()  # [0, 1] range
+            nn.Sigmoid()
         )
 
-        # Cantor attention fusion
         self.cantor_fusion = CantorScaleFusion(
-            feature_dim=max(scales),
-            scales=scales,
+            feature_dim=self.latent_dim,
+            scales=self.scales,
             num_heads=8,
             cantor_depth=8
         )
 
-        # Decoder (from fused latents + image)
-        self.decoder = self._build_decoder(input_channels, image_size)
-
-        # Loss
-        self.loss_fn = GeometricVAELoss(scales=scales)
+        self.decoder_fc = nn.Sequential(
+            nn.Linear(self.latent_dim, 64 * 8 * 8),
+            nn.GELU(),
+        )
+        self.decoder_conv = self._build_decoder(input_channels, image_size)
+        self.loss_fn = GeometricVAELoss(scales=self.scales, use_lpips=False)
 
     def _build_encoder(self, in_channels):
-        """CNN encoder for images."""
+        """CNN encoder for images mapping [B, C, H, W] -> [B, 1024]."""
         return nn.Sequential(
-            nn.Conv2d(in_channels, 64, 7, 2, 3),
+            nn.Conv2d(in_channels, 64, 3, 2, 1),
             nn.BatchNorm2d(64),
             nn.ReLU(),
-            # ... ResNet-style blocks ...
+            nn.Conv2d(64, 128, 3, 2, 1),
+            nn.BatchNorm2d(128),
+            nn.ReLU(),
             nn.AdaptiveAvgPool2d(1),
             nn.Flatten(),
-            nn.Linear(2048, 1024)
+            nn.Linear(128, 1024)
         )
 
     def _build_decoder(self, out_channels, image_size):
-        """CNN decoder for images."""
+        """CNN decoder mapping [B, 64, 8, 8] -> [B, C, H, W]."""
         return nn.Sequential(
-            nn.Linear(1024, 2048),
+            nn.ConvTranspose2d(64, 32, 4, 2, 1),
             nn.ReLU(),
-            # ... Deconv blocks ...
-            nn.ConvTranspose2d(64, out_channels, 7, 2, 3),
+            nn.Conv2d(32, out_channels, 3, 1, 1),
             nn.Sigmoid()
         )
 
     def encode(self, image):
-        """
-        Encode image to multi-scale pentachora on Cantor dust.
-
-        Returns:
-            vertices_dict: {scale: [B, 5, scale_dim]}
-            latent_positions: [B, num_scales]
-            fused_features: [B, max_scale]
-        """
         B = image.shape[0]
-
-        # Encode image
         features = self.image_encoder(image)  # [B, 1024]
-
-        # Predict Cantor positions
         latent_positions = self.position_predictor(features)  # [B, num_scales]
 
-        # Extract pentachora at each scale
         vertices_dict = {}
         features_list = []
 
-        for i, scale in enumerate(self.scales):
-            # Extract vertices
+        for scale in self.scales:
             vertices_flat = self.pentachoron_extractors[str(scale)](features)
-            vertices = vertices_flat.view(B, 5, scale)  # [B, 5, scale]
-            vertices = F.normalize(vertices, dim=-1)  # On sphere
-
+            vertices = vertices_flat.view(B, 5, scale)
+            vertices = F.normalize(vertices, dim=-1)
             vertices_dict[scale] = vertices
+            features_list.append(vertices.mean(dim=1))
 
-            # Use centroid as scale feature
-            centroid = vertices.mean(dim=1)  # [B, scale]
-            features_list.append(centroid)
-
-        # Fuse via Cantor attention
-        fused = self.cantor_fusion(
-            features=features,
-            scale_features=features_list
-        )
-
+        fused = self.cantor_fusion(features=features, scale_features=features_list)
         return vertices_dict, latent_positions, fused
 
-    def decode(self, fused_features, original_image):
-        """Decode from fused features."""
-        # Reshape for decoder
+    def decode(self, fused_features, target_size=None):
+        """Decode purely from fused latent features (no target image leakage)."""
         B = fused_features.shape[0]
-
-        # Combine with flattened image (as you suggested!)
-        image_flat = original_image.view(B, -1)  # [B, 3*H*W]
-
-        # Concatenate
-        combined = torch.cat([fused_features, image_flat], dim=1)
-
-        # Decode
-        reconstructed = self.decoder(combined)
-
-        return reconstructed
+        h = self.decoder_fc(fused_features).view(B, 64, 8, 8)
+        out = self.decoder_conv(h)
+        size = target_size or (self.image_size, self.image_size)
+        if out.shape[-2:] != size:
+            out = F.interpolate(out, size=size, mode="bilinear", align_corners=False)
+        return out
 
     def forward(self, image):
-        # Encode
         vertices_dict, latent_positions, fused = self.encode(image)
-
-        # Decode
-        reconstructed = self.decode(fused, image)
-
+        reconstructed = self.decode(fused, target_size=(image.shape[-2], image.shape[-1]))
         return reconstructed, vertices_dict, latent_positions

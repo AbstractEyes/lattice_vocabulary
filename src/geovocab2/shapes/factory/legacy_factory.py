@@ -256,7 +256,7 @@ class LegacyFactory(FactoryBase):
 
         # Use formulas for geometric validation
         try:
-            from shapes.formula.engineering.simplex import SimplexVolume, SimplexQuality
+            from geovocab2.shapes.formula.engineering.simplex import SimplexVolume, SimplexQuality
 
             # Volume check
             vol_formula = SimplexVolume()
@@ -312,7 +312,7 @@ class LegacyFactory(FactoryBase):
             Dictionary with volume, quality, edge statistics, etc.
         """
         try:
-            from shapes.formula.engineering.simplex import (
+            from geovocab2.shapes.formula.engineering.simplex import (
                 SimplexVolume, SimplexQuality, SimplexEdges, SimplexCentroid
             )
 

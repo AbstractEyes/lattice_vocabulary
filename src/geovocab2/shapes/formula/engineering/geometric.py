@@ -257,13 +257,13 @@ class RaySphereIntersection(FormulaBase):
         # Discriminant
         discriminant = b ** 2 - 4 * a * c
 
-        # Hit if discriminant >= 0
-        hit = discriminant >= 0
-
         # Compute t values
         sqrt_disc = torch.sqrt(torch.clamp(discriminant, min=0.0))
         t_near = (-b - sqrt_disc) / (2.0 * a + 1e-10)
         t_far = (-b + sqrt_disc) / (2.0 * a + 1e-10)
+
+        # Hit only if discriminant >= 0 AND at least one intersection lies in front of ray (t_far >= 0)
+        hit = (discriminant >= 0) & (t_far >= 0)
 
         # Hit points
         hit_point_near = ray_origin + t_near.unsqueeze(-1) * ray_direction
@@ -514,21 +514,44 @@ class ClosestPointOnTriangle(FormulaBase):
         u = (dot11 * dot02 - dot01 * dot12) * inv_denom
         v = (dot00 * dot12 - dot01 * dot02) * inv_denom
 
-        # Clamp to triangle
-        u = torch.clamp(u, 0.0, 1.0)
-        v = torch.clamp(v, 0.0, 1.0)
+        # Exact Voronoi projection: if inside triangle, use planar projection;
+        # otherwise project orthogonally onto each of the 3 edges [v0,v1], [v1,v2], [v2,v0] and take nearest.
+        w_plane = 1.0 - u - v
+        is_inside = (u >= 0.0) & (v >= 0.0) & (w_plane >= 0.0)
+        p_plane = w_plane.unsqueeze(-1) * v0 + u.unsqueeze(-1) * v1 + v.unsqueeze(-1) * v2
+        bary_plane = torch.stack([w_plane, u, v], dim=-1)
 
-        # Ensure u + v <= 1
-        uv_sum = u + v
-        scale = torch.where(uv_sum > 1.0, 1.0 / (uv_sum + 1e-10), torch.ones_like(uv_sum))
-        u = u * scale
-        v = v * scale
+        def _proj_edge(a_pt, b_pt):
+            ab = b_pt - a_pt
+            denom = torch.sum(ab * ab, dim=-1).clamp(min=1e-12)
+            t_param = (torch.sum((point - a_pt) * ab, dim=-1) / denom).clamp(0.0, 1.0)
+            proj = a_pt + t_param.unsqueeze(-1) * ab
+            dist_sq = torch.sum((point - proj) ** 2, dim=-1)
+            return proj, dist_sq, t_param
 
-        w = 1.0 - u - v
+        p01, d01, t01 = _proj_edge(v0, v1)
+        p12, d12, t12 = _proj_edge(v1, v2)
+        p20, d20, t20 = _proj_edge(v2, v0)
 
-        # Closest point
-        barycentric = torch.stack([w, u, v], dim=-1)
-        closest_point = w.unsqueeze(-1) * v0 + u.unsqueeze(-1) * v1 + v.unsqueeze(-1) * v2
+        z = torch.zeros_like(t01)
+        b01 = torch.stack([1.0 - t01, t01, z], dim=-1)
+        b12 = torch.stack([z, 1.0 - t12, t12], dim=-1)
+        b20 = torch.stack([t20, z, 1.0 - t20], dim=-1)
+
+        # Pick minimum distance among the 3 edges
+        edge_dists = torch.stack([d01, d12, d20], dim=-1)  # [..., 3]
+        best_edge = torch.argmin(edge_dists, dim=-1)  # [...]
+        edge_pts = torch.stack([p01, p12, p20], dim=-2)  # [..., 3, dim]
+        edge_barys = torch.stack([b01, b12, b20], dim=-2)  # [..., 3, 3]
+
+        idx_pt = best_edge.unsqueeze(-1).unsqueeze(-1).expand(*best_edge.shape, 1, point.shape[-1])
+        idx_bary = best_edge.unsqueeze(-1).unsqueeze(-1).expand(*best_edge.shape, 1, 3)
+        p_edge = torch.gather(edge_pts, dim=-2, index=idx_pt).squeeze(-2)
+        bary_edge = torch.gather(edge_barys, dim=-2, index=idx_bary).squeeze(-2)
+
+        closest_point = torch.where(is_inside.unsqueeze(-1), p_plane, p_edge)
+        barycentric = torch.where(is_inside.unsqueeze(-1), bary_plane, bary_edge)
+        w, u, v = barycentric[..., 0], barycentric[..., 1], barycentric[..., 2]
 
         # Distance
         distance = torch.norm(point - closest_point, dim=-1)

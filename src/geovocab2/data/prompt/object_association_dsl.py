@@ -49,7 +49,7 @@ from typing import List, Dict, Optional, Tuple
 from dataclasses import dataclass
 
 # Import the data
-from bulk_caption_data import BulkCaptions
+from geovocab2.data.prompt.bulk_caption_data import BulkCaptions
 
 # ============================================================================
 # CATEGORY MAPPING - Clean subset for objects only

@@ -12,94 +12,127 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import triton
-import triton.language as tl
 import time
 from dataclasses import dataclass
 from typing import List, Tuple
 import gc
+
+try:
+    import triton
+    import triton.language as tl
+    HAS_TRITON = True
+except ImportError:
+    triton = None
+    tl = None
+    HAS_TRITON = False
 
 
 # =============================================================================
 # PRODUCTION MODULES
 # =============================================================================
 
-@triton.jit
-def cantor_gelu_fwd_kernel(x_ptr, out_ptr, n_elements, step, strength, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
+if HAS_TRITON:
+    @triton.jit
+    def cantor_gelu_fwd_kernel(x_ptr, out_ptr, n_elements, step, strength, BLOCK: tl.constexpr):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
 
-    x = tl.load(x_ptr + offs, mask=mask)
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
 
-    x3 = x * x * x
-    inner = 0.7978845608028654 * (x + 0.044715 * x3)
-    e2 = tl.exp(2.0 * inner)
-    tanh_val = (e2 - 1.0) / (e2 + 1.0)
-    gelu = 0.5 * x * (1.0 + tanh_val)
+        x3 = x * x * x
+        inner = 0.7978845608028654 * (x + 0.044715 * x3)
+        # Overflow-safe tanh: sign(u) * (1 - exp(-2|u|)) / (1 + exp(-2|u|))
+        abs_inner = tl.abs(inner)
+        e_neg = tl.exp(-2.0 * abs_inner)
+        sign_in = tl.where(inner >= 0.0, 1.0, -1.0)
+        tanh_val = sign_in * (1.0 - e_neg) / (1.0 + e_neg)
+        gelu = 0.5 * x * (1.0 + tanh_val)
 
-    snapped = (x / step)
-    snapped = snapped - (snapped % 1.0)
-    snapped = snapped * step
-
-    out = strength * snapped + (1.0 - strength) * gelu
-    tl.store(out_ptr + offs, out, mask=mask)
+        snapped = tl.floor(x / step) * step
+        out = strength * snapped + (1.0 - strength) * gelu
+        tl.store(out_ptr + offs, out, mask=mask)
 
 
-@triton.jit
-def cantor_gelu_bwd_kernel(grad_out_ptr, x_ptr, grad_x_ptr, n_elements, step, strength, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
+    @triton.jit
+    def cantor_gelu_bwd_kernel(grad_out_ptr, x_ptr, grad_x_ptr, n_elements, step, strength, BLOCK: tl.constexpr):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
 
-    grad_out = tl.load(grad_out_ptr + offs, mask=mask)
-    x = tl.load(x_ptr + offs, mask=mask)
+        grad_out = tl.load(grad_out_ptr + offs, mask=mask).to(tl.float32)
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
 
-    x3 = x * x * x
-    inner = 0.7978845608028654 * (x + 0.044715 * x3)
-    e2 = tl.exp(2.0 * inner)
-    tanh_inner = (e2 - 1.0) / (e2 + 1.0)
+        x3 = x * x * x
+        inner = 0.7978845608028654 * (x + 0.044715 * x3)
+        abs_inner = tl.abs(inner)
+        e_neg = tl.exp(-2.0 * abs_inner)
+        sign_in = tl.where(inner >= 0.0, 1.0, -1.0)
+        tanh_inner = sign_in * (1.0 - e_neg) / (1.0 + e_neg)
 
-    sech2 = 1.0 - tanh_inner * tanh_inner
-    f_prime = 0.7978845608028654 * (1.0 + 0.134145 * x * x)
-    gelu_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * x * sech2 * f_prime
+        sech2 = 1.0 - tanh_inner * tanh_inner
+        f_prime = 0.7978845608028654 * (1.0 + 0.134145 * x * x)
+        gelu_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * x * sech2 * f_prime
 
-    grad_x = grad_out * (strength + (1.0 - strength) * gelu_grad)
-    tl.store(grad_x_ptr + offs, grad_x, mask=mask)
+        grad_x = grad_out * (strength + (1.0 - strength) * gelu_grad)
+        tl.store(grad_x_ptr + offs, grad_x, mask=mask)
 
 
 class _CantorGELUFunc(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, step, strength):
-        out = torch.empty_like(x)
-        n = x.numel()
-        cantor_gelu_fwd_kernel[(triton.cdiv(n, 1024),)](x, out, n, step, strength, BLOCK=1024)
-        ctx.save_for_backward(x)
-        ctx.step, ctx.strength = step, strength
+    def forward(ctx, x, step, strength_tensor):
+        s_val = float(strength_tensor.detach().item())
+        if HAS_TRITON and x.is_cuda:
+            out = torch.empty_like(x)
+            n = x.numel()
+            cantor_gelu_fwd_kernel[(triton.cdiv(n, 1024),)](x, out, n, step, s_val, BLOCK=1024)
+        else:
+            x_f32 = x.float()
+            gelu = F.gelu(x_f32, approximate="tanh")
+            snapped = torch.floor(x_f32 / step) * step
+            out = (s_val * snapped + (1.0 - s_val) * gelu).to(x.dtype)
+        ctx.save_for_backward(x, strength_tensor)
+        ctx.step = step
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
-        x, = ctx.saved_tensors
-        grad_x = torch.empty_like(x)
-        n = x.numel()
-        cantor_gelu_bwd_kernel[(triton.cdiv(n, 1024),)](
-            grad_out.contiguous(), x, grad_x, n, ctx.step, ctx.strength, BLOCK=1024
-        )
-        return grad_x, None, None
+        x, strength_tensor = ctx.saved_tensors
+        s_val = float(strength_tensor.detach().item())
+        x_f32 = x.float()
+        go_f32 = grad_out.float()
+        gelu = F.gelu(x_f32, approximate="tanh")
+        snapped = torch.floor(x_f32 / ctx.step) * ctx.step
+
+        if HAS_TRITON and x.is_cuda:
+            grad_x = torch.empty_like(x)
+            n = x.numel()
+            cantor_gelu_bwd_kernel[(triton.cdiv(n, 1024),)](
+                grad_out.contiguous(), x, grad_x, n, ctx.step, s_val, BLOCK=1024
+            )
+        else:
+            inner = 0.7978845608028654 * (x_f32 + 0.044715 * x_f32 * x_f32 * x_f32)
+            tanh_inner = torch.tanh(inner)
+            sech2 = 1.0 - tanh_inner * tanh_inner
+            f_prime = 0.7978845608028654 * (1.0 + 0.134145 * x_f32 * x_f32)
+            gelu_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * x_f32 * sech2 * f_prime
+            grad_x = (go_f32 * (s_val + (1.0 - s_val) * gelu_grad)).to(x.dtype)
+
+        grad_strength = (go_f32 * (snapped - gelu)).sum().to(strength_tensor.dtype)
+        return grad_x, None, grad_strength
 
 
 class CantorGELU(nn.Module):
     def __init__(self, num_stairs: int = 16, value_range: float = 4.0, init_strength: float = 0.5):
         super().__init__()
         self.step = 2 * value_range / num_stairs
-        self.strength = nn.Parameter(torch.tensor(init_strength))
+        self.strength = nn.Parameter(torch.tensor(float(init_strength)))
         self.num_stairs = num_stairs
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not self.training:
             return F.gelu(x)
-        s = torch.sigmoid(self.strength).item()
+        s = torch.sigmoid(self.strength)
         return _CantorGELUFunc.apply(x.contiguous(), self.step, s)
 
 

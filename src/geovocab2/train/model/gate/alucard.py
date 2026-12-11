@@ -142,8 +142,12 @@ class AlucardFormulaBlock(nn.Module):
         y: [B,T,D]
         aux: Dict[str,Tensor] with gates/masks/diagnostics
     """
-    def __init__(self, cfg: Dict = CONFIG):
+    def __init__(self, cfg: Optional[Dict] = None):
         super().__init__()
+        if cfg is None:
+            cfg = AlucardFormulaConfig().to_dict()
+        elif isinstance(cfg, AlucardFormulaConfig):
+            cfg = cfg.to_dict()
         d = cfg["model_dim"]
         self.cfg = cfg
         self.norm_in = select_norm(cfg["norm"], d)

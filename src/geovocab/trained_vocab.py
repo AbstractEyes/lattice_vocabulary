@@ -12,7 +12,12 @@
 """
 
 import numpy as np
-from datasets import load_dataset
+
+try:
+    from datasets import load_dataset
+except ImportError:
+    load_dataset = None
+
 from .pretrained_geometric_vocab import PretrainedGeometricVocab
 
 
@@ -20,7 +25,8 @@ class UsedVocabSnapshot:
     """Stores only the manifestation trail for used tokens."""
 
     def __init__(self, base_vocab: PretrainedGeometricVocab):
-        self.base_repo = base_vocab.repo_id
+        self.base_vocab = base_vocab
+        self.base_repo = getattr(base_vocab, "repo_id", "custom")
         self.base_split = "wordnet_eng"  # or from config
         self.dim = base_vocab.dim
 
@@ -49,7 +55,7 @@ class UsedVocabSnapshot:
     def _compute_transform(self, base: np.ndarray, manifested: np.ndarray):
         """Store minimal transform info."""
         if base is None:
-            return {"type": "generated", "pooled": manifested.mean(0)}
+            return {"type": "generated", "value": manifested.mean(0).astype(np.float32)}
 
         # Could store as delta, scale factor, rotation, etc.
         delta = manifested - base
@@ -105,16 +111,24 @@ def export_used_vocab(snapshot: UsedVocabSnapshot) -> dict:
 class EfficientVocabLoader:
     """Reconstruct vocabulary from snapshot."""
 
-    def __init__(self, snapshot_path: str):
-        data = load_dataset(snapshot_path)
+    def __init__(self, snapshot_path: str, base_vocab: PretrainedGeometricVocab = None, snapshot_data: dict = None):
+        if snapshot_data is not None:
+            data = snapshot_data
+        else:
+            if load_dataset is None:
+                raise ImportError("datasets is required to load snapshot from disk/Hub.")
+            data = load_dataset(snapshot_path)
 
         # Load base vocab (cached across models using same base)
-        self.base = PretrainedGeometricVocab(
-            repo_id=data["base_vocab"]["repo"],
-            split=data["base_vocab"]["split"],
-            dim=data["base_vocab"]["dim"],
-            manifest_specials=False
-        )
+        if base_vocab is not None:
+            self.base = base_vocab
+        else:
+            self.base = PretrainedGeometricVocab(
+                repo_id=data["base_vocab"]["repo"],
+                split=data["base_vocab"]["split"],
+                dim=data["base_vocab"]["dim"],
+                manifest_specials=False
+            )
 
         # Apply transforms lazily
         self.transforms = {
@@ -122,6 +136,23 @@ class EfficientVocabLoader:
             for rec in data["used_tokens"]
             if "transform_type" in rec
         }
+
+    def _apply_transform(self, base: np.ndarray, record: dict) -> np.ndarray:
+        """Reconstruct a crystal by applying a recorded snapshot transform."""
+        t_type = record.get("transform_type", "identity")
+        t_data = record.get("transform_data")
+
+        if t_type == "identity":
+            return base
+        if t_type == "delta_pooled":
+            delta = np.asarray(t_data, dtype=np.float32)
+            if base is None:
+                return self.base._deterministic_pentachoron(delta)
+            return np.asarray(base, dtype=np.float32) + delta[None, :]
+        if t_type == "generated":
+            center = np.asarray(t_data, dtype=np.float32)
+            return self.base._deterministic_pentachoron(center)
+        raise ValueError(f"Unknown transform_type: {t_type!r}")
 
     def get_crystal(self, token_id: int) -> np.ndarray:
         if token_id in self.transforms:

@@ -130,8 +130,13 @@ class PentaFreqExtractor(nn.Module):
 class PentachoronCrossAttention(nn.Module):
     """Cross-attention over pentachoron vertices using adjacency masking"""
 
-    def __init__(self, dim: int, num_heads: int = 14, dropout: float = 0.0):
+    def __init__(self, dim: int, num_heads: int = 8, dropout: float = 0.0):
         super().__init__()
+        if dim % num_heads != 0:
+            # Select the largest divisor of dim not exceeding num_heads (at least 1)
+            valid_heads = [h for h in range(min(num_heads, dim), 0, -1) if dim % h == 0]
+            num_heads = valid_heads[0] if valid_heads else 1
+        self.num_heads = num_heads
         self.attn = nn.MultiheadAttention(
             dim, num_heads=num_heads, dropout=dropout, batch_first=True
         )

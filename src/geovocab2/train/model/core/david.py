@@ -86,14 +86,14 @@ class CayleyChaosLoss(nn.Module):
         self.gram_weight = gram_weight
         self.use_sqrt_volume = use_sqrt_volume
 
-        self.register_buffer('_triu_i', None)
-        self.register_buffer('_triu_j', None)
+        indices = torch.triu_indices(5, 5, offset=1)
+        self.register_buffer('_triu_i', indices[0], persistent=False)
+        self.register_buffer('_triu_j', indices[1], persistent=False)
 
     def _get_triu_indices(self, device: torch.device):
-        if self._triu_i is None or self._triu_i.device != device:
-            indices = torch.triu_indices(5, 5, offset=1, device=device)
-            self._triu_i = indices[0]
-            self._triu_j = indices[1]
+        if self._triu_i.device != device:
+            self._triu_i = self._triu_i.to(device)
+            self._triu_j = self._triu_j.to(device)
         return self._triu_i, self._triu_j
 
     def compute_cayley_menger_volume(self, X: torch.Tensor) -> torch.Tensor:
@@ -125,13 +125,14 @@ class CayleyChaosLoss(nn.Module):
         return edge_dev
 
     def compute_gram_condition(self, X: torch.Tensor) -> torch.Tensor:
-        centered = X - X.mean(dim=1, keepdim=True)
-        gram = torch.bmm(centered, centered.transpose(1, 2))
+        # Use 4x4 edge Gram matrix (5x5 centered Gram has rank <= 4 => det == 0 identically)
+        edges = X[:, 1:, :] - X[:, 0:1, :]
+        gram = torch.bmm(edges, edges.transpose(1, 2))
 
         gram_trace = torch.diagonal(gram, dim1=1, dim2=2).sum(dim=1)
-        gram_det = torch.linalg.det(gram)
+        gram_det = torch.linalg.det(gram).clamp(min=0.0)
 
-        condition = gram_det / gram_trace.clamp(min=1e-6)
+        condition = gram_det / (gram_trace / 4.0).clamp(min=1e-6).pow(4)
         gram_penalty = F.relu(1.0 - condition)
 
         return gram_penalty

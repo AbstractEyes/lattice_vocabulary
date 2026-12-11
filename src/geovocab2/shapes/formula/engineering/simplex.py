@@ -83,8 +83,8 @@ def _stable_simplex_volume(vertices: torch.Tensor) -> Tuple[torch.Tensor, torch.
     scale = mean_edge[..., None, None]  # broadcast
     E = E / scale
 
-    # Gram matrix (symmetric PSD in the ideal case)
-    G = E.transpose(-2, -1) @ E                 # [..., k, k] fp64
+    # Gram matrix G = E @ E^T (symmetric PSD of shape [..., k, k])
+    G = E @ E.transpose(-2, -1)                 # [..., k, k] fp64
     G = 0.5 * (G + G.transpose(-2, -1))         # symmetrize
 
     # Cholesky with adaptive jitter for rank-deficiency
@@ -300,25 +300,21 @@ class BarycentricCoordinates(FormulaBase):
         v0 = simplex_vertices[..., 0:1, :]  # [..., 1, dim]
         v_rest = simplex_vertices[..., 1:, :]  # [..., k, dim]
 
-        # Edge vectors from v0
+        # Edge vectors from v0: [..., k, dim]
         edges = v_rest - v0  # [..., k, dim]
 
-        # Vector from v0 to points
-        p_rel = points.unsqueeze(-2) - v0  # [..., n_points, 1, dim]
+        # Vector from v0 to points: [..., n_points, dim]
+        p_rel = points - v0  # [..., n_points, dim]
 
-        # Solve least squares: edges^T @ lambda = p_rel
-        # Using pseudo-inverse for general case
+        # Solve least squares: edges^T @ lambda = p_rel  =>  (edges @ edges^T) @ lambda = edges @ p_rel
         edges_t = edges.transpose(-2, -1)  # [..., dim, k]
 
-        # Compute (edges^T edges)^(-1) edges^T
-        gram = torch.matmul(edges_t, edges)  # [..., k, k]
+        gram = torch.matmul(edges, edges_t)  # [..., k, k]
         gram_inv = torch.linalg.pinv(gram)  # [..., k, k]
 
-        # Lambda = gram_inv @ edges^T @ p_rel
-        lambda_vals = torch.matmul(
-            torch.matmul(gram_inv, edges_t),
-            p_rel.squeeze(-2).unsqueeze(-1)
-        ).squeeze(-1)  # [..., n_points, k]
+        # rhs = p_rel @ edges^T -> [..., n_points, k]
+        rhs = torch.matmul(p_rel, edges_t)
+        lambda_vals = torch.matmul(rhs, gram_inv)  # [..., n_points, k]
 
         # Compute all weights
         w0 = 1.0 - lambda_vals.sum(dim=-1, keepdim=True)  # [..., n_points, 1]
@@ -474,7 +470,7 @@ class SimplexVolumeExtended(FormulaBase):
             mean_edge = dists[..., iu, ju].mean(dim=-1).clamp(min=1e-12)
         E = E / mean_edge[..., None, None]
 
-        G = E.transpose(-2, -1) @ E                            # [..., k, k]
+        G = E @ E.transpose(-2, -1)                            # [..., k, k]
         G = 0.5 * (G + G.transpose(-2, -1))
 
         eye_k = torch.eye(k, dtype=G.dtype, device=G.device)
@@ -602,10 +598,11 @@ class SimplexQualityExtended(FormulaBase):
         edge_mean = all_edges.mean(dim=-1).clamp(min=1e-12)
         edge_cv = (all_edges.std(dim=-1) / edge_mean).clamp(min=0.0)
 
-        # NEW: Gram condition index
+        # NEW: Gram condition index (G = E @ E^T of shape [..., k, k])
         v0 = vertices[..., 0:1, :]
         E = (vertices[..., 1:, :] - v0).to(torch.float64)
-        G = 0.5 * (E.transpose(-2, -1) @ E + (E.transpose(-2, -1) @ E).transpose(-2, -1))
+        G_raw = E @ E.transpose(-2, -1)
+        G = 0.5 * (G_raw + G_raw.transpose(-2, -1))
         evals = torch.linalg.eigvalsh(G).real.clamp(min=1e-20)
         cond_index = (evals[..., -1] / evals[..., 0]).to(vertices.dtype)
 
@@ -1263,8 +1260,8 @@ class CMLogDetRegularizer(FormulaBase):
     def forward(self, vertices: torch.Tensor) -> Dict[str, torch.Tensor]:
         x = vertices
         v0 = x[..., 0:1, :]
-        E = (x[..., 1:, :] - v0).to(torch.float64)        # [..., dim, k]
-        G = E.transpose(-2, -1) @ E
+        E = (x[..., 1:, :] - v0).to(torch.float64)        # [..., k, dim]
+        G = E @ E.transpose(-2, -1)                       # [..., k, k]
         G = 0.5 * (G + G.transpose(-2, -1))
 
         # Cholesky logdet (stable)
