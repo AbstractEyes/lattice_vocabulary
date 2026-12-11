@@ -103,6 +103,7 @@ class PrimeCantorSpace:
         self.primes = sieve_primes_up_to(self.max_value)
         self.sieve_seconds = time.perf_counter() - t0
         self.num_primes = int(self.primes.size)
+        self._phase_cache: Dict[Tuple[int, str], np.ndarray] = {}
 
     def cantor_coords(self, seq_len: int) -> np.ndarray:
         """Exact monotonic float64 Cantor-Lebesgue coordinates in [0, 1]."""
@@ -156,6 +157,10 @@ class PrimeCantorSpace:
         preserving exact prime-gap ratios:
             psi(m) = ln(p(m) / p(0)) / ln(p(S-1) / p(0))
         """
+        key = (int(seq_len), mode)
+        cached = self._phase_cache.get(key)
+        if cached is not None:
+            return cached
         c = self.cantor_coords(seq_len)
         if mode == "nearest":
             p = self.nearest_prime(c * float(self.max_value))
@@ -164,8 +169,11 @@ class PrimeCantorSpace:
         log_p = np.log(p.astype(np.float64))
         span = log_p[-1] - log_p[0]
         if span <= 1e-12:
-            return np.linspace(0.0, 1.0, seq_len, dtype=np.float64)
-        return (log_p - log_p[0]) / span
+            res = np.linspace(0.0, 1.0, seq_len, dtype=np.float64)
+        else:
+            res = (log_p - log_p[0]) / span
+        self._phase_cache[key] = res
+        return res
 
 
 # ==============================================================================
@@ -266,30 +274,31 @@ class PrimeCantorRoPE(nn.Module):
             cantor_phase_f64 = torch.from_numpy(psi).to(device=device, dtype=torch.float64)
 
         if dynamic_gates is not None:
-            # Differentiable sequence- or token-adaptive Cantor warp:
-            #   phi_{b,h}(m) = (1 - g_{b,h,m}) * m + g_{b,h,m} * (S - 1) * psi_prime(m)
-            g = dynamic_gates.to(torch.float64)
+            # Prime coordinates and inv_freq were derived in float64 from [2, 10^8];
+            # once normalized onto [0, S - 1], float32 trig uses full AVX2 SIMD width.
+            g = dynamic_gates.float()
             if g.dim() == 2:
                 g = g.unsqueeze(-1)  # [B, H, 1]
             span = float(max(1, S - 1))
-            cantor_pos = cantor_phase_f64 * span  # [S]
-            phi = (1.0 - g) * pos[None, None, :] + g * cantor_pos[None, None, :]  # [B, H, S]
-            angles = phi.unsqueeze(-1) * self.inv_freq_f64[None, None, None, :]  # [B, H, S, D/2]
-            cos = torch.cos(angles).float()
-            sin = torch.sin(angles).float()
+            pos_f = pos.float()
+            cantor_pos = (cantor_phase_f64 * span).float()  # [S]
+            inv_f = self.inv_freq_f64.float()
+            phi = (1.0 - g) * pos_f[None, None, :] + g * cantor_pos[None, None, :]  # [B, H, S]
+            angles = phi.unsqueeze(-1) * inv_f[None, None, None, :]  # [B, H, S, D/2]
+            cos = torch.cos(angles)
+            sin = torch.sin(angles)
             return self._rotate_half(q, cos, sin), self._rotate_half(k, cos, sin)
 
         if self.learnable_cantor_gate:
-            # Differentiable convex warp on [0, S - 1]:
-            #   phi_h(m) = (1 - g_h) * m + g_h * (S - 1) * psi_prime(m)
-            # Autograd flows cleanly into cantor_gate_logits via d(phi)/dg = (S-1)*psi - m.
-            g = torch.sigmoid(self.cantor_gate_logits).to(torch.float64)  # [H]
+            g = torch.sigmoid(self.cantor_gate_logits).float()  # [H]
             span = float(max(1, S - 1))
-            cantor_pos = cantor_phase_f64 * span  # [S] in [0, S - 1]
-            phi = (1.0 - g[:, None]) * pos[None, :] + g[:, None] * cantor_pos[None, :]  # [H, S]
-            angles = phi[:, :, None] * self.inv_freq_f64[None, None, :]  # [H, S, D/2]
-            cos = torch.cos(angles).float().unsqueeze(0)  # [1, H, S, D/2]
-            sin = torch.sin(angles).float().unsqueeze(0)
+            pos_f = pos.float()
+            cantor_pos = (cantor_phase_f64 * span).float()
+            inv_f = self.inv_freq_f64.float()
+            phi = (1.0 - g[:, None]) * pos_f[None, :] + g[:, None] * cantor_pos[None, :]  # [H, S]
+            angles = phi[:, :, None] * inv_f[None, None, :]  # [H, S, D/2]
+            cos = torch.cos(angles).unsqueeze(0)  # [1, H, S, D/2]
+            sin = torch.sin(angles).unsqueeze(0)
             return self._rotate_half(q, cos, sin), self._rotate_half(k, cos, sin)
 
         if H < 2:
@@ -441,9 +450,11 @@ class CaterpillarPentachoronSegment(nn.Module):
         seg_sigma_init = -2.2 + 0.4 * segment_idx  # Tighter locally, wider upward
 
         self.norm1 = nn.LayerNorm(D)
-        self.q_proj = nn.Linear(D, D, bias=False)
-        self.k_proj = nn.Linear(D, D, bias=False)
-        self.v_proj = nn.Linear(D, D, bias=False)
+        plane_dim = D * cfg.plane_multiplier if use_planar_pentachoron else 0
+        self.plane_dim = plane_dim
+        self.plane_head_dim = self.head_dim * cfg.plane_multiplier if use_planar_pentachoron else 0
+        # Single fused QKV (+ optional larger-plane value lift) projection: 1 GEMM instead of 4
+        self.qkv_proj = nn.Linear(D, 3 * D + plane_dim, bias=False)
 
         self.rope = PrimeCantorRoPE(
             head_dim=self.head_dim,
@@ -461,18 +472,16 @@ class CaterpillarPentachoronSegment(nn.Module):
             nn.init.zeros_(self.ctx_gate_proj.weight)
             nn.init.zeros_(self.ctx_gate_proj.bias)
 
-        # Gaussian envelope predictor for prime-directed key neighborhoods
+        # Isotropic per-head Gaussian envelope predictor for prime-directed key neighborhoods
+        # Rank-1 variance penalty ||q_m||^2 * sigma_n^2 eliminates the 2nd full QK^T matmul!
         if use_gaussian:
-            self.k_log_sigma = nn.Linear(D, D)
+            self.k_log_sigma = nn.Linear(D, H)
             nn.init.zeros_(self.k_log_sigma.weight)
             nn.init.constant_(self.k_log_sigma.bias, seg_sigma_init)
             self.gauss_weight = nn.Parameter(torch.tensor(cfg.gaussian_logit_weight))
 
         # Larger-plane directional difference & pentachoron preservation
         if use_planar_pentachoron:
-            plane_dim = D * cfg.plane_multiplier
-            self.plane_head_dim = self.head_dim * cfg.plane_multiplier
-            self.v_lift = nn.Linear(D, plane_dim, bias=False)
             self.diff_down = nn.Linear(plane_dim, D, bias=False)
             nn.init.normal_(self.diff_down.weight, std=0.02)
             self.diff_gate = nn.Parameter(torch.tensor(0.25))
@@ -488,6 +497,7 @@ class CaterpillarPentachoronSegment(nn.Module):
             nn.init.zeros_(self.penta_to_hidden.weight)
             self.penta_gate = nn.Parameter(torch.tensor(0.2))
             self.hinge_mix = nn.Parameter(torch.tensor(0.6))
+            self.register_buffer("_eye4", torch.eye(4, dtype=torch.float32))
 
         # Signed Aleph Address behavioral signaling (AbstractPhil/alephlm-0):
         # 5 oriented unit anchors per segment (matching pentachoron 5-axis symmetry)
@@ -517,6 +527,17 @@ class CaterpillarPentachoronSegment(nn.Module):
             nn.Dropout(cfg.dropout),
             nn.Linear(D * 2, D),
         )
+
+    def _fast_pentachoron_volume(self, pentachoron: torch.Tensor) -> torch.Tensor:
+        """
+        Exact 4-simplex volume V_4 = sqrt(max(det(E E^T), 0)) / 24 in fp32.
+        Because vertices sit on the unit circumradius shell, G = E E^T is well-conditioned
+        at O(1) scale without needing float64 cdist + Cholesky fallback loops.
+        """
+        E = pentachoron[..., 1:, :] - pentachoron[..., :1, :]  # [B, S, 4, p_dim]
+        G = torch.matmul(E, E.transpose(-2, -1))               # [B, S, 4, 4]
+        det = torch.linalg.det(G + 1e-6 * self._eye4).clamp_min(1e-12)
+        return torch.sqrt(det) / 24.0
 
     def forward(
         self,
@@ -560,83 +581,110 @@ class CaterpillarPentachoronSegment(nn.Module):
                 self.rope.cantor_gate_logits[None, :] + self.ctx_gate_proj(h_ctx)
             )  # [B, H]
 
-        q = self.q_proj(h).view(B, S, H, Dh).transpose(1, 2)  # [B, H, S, Dh]
-        k = self.k_proj(h).view(B, S, H, Dh).transpose(1, 2)
-        v = self.v_proj(h).view(B, S, H, Dh).transpose(1, 2)
+        # Single fused QKV (+ larger-plane lift) projection
+        qkv_all = self.qkv_proj(h)
+        if self.use_planar_pentachoron:
+            q_flat, k_flat, v_flat, v_plane_flat = qkv_all.split([D, D, D, self.plane_dim], dim=-1)
+        else:
+            q_flat, k_flat, v_flat = qkv_all.split([D, D, D], dim=-1)
+            v_plane_flat = None
+
+        q = q_flat.view(B, S, H, Dh).transpose(1, 2)  # [B, H, S, Dh]
+        k = k_flat.view(B, S, H, Dh).transpose(1, 2)
+        v = v_flat.view(B, S, H, Dh).transpose(1, 2)
 
         # 1. Prime-direction rotary encoding
         q, k = self.rope(q, k, cantor_phase_f64=cantor_phase_f64, dynamic_gates=dyn_gates)
 
-        # 2. Gaussian prime neighborhood envelope on K
+        # 2. Isotropic Gaussian prime neighborhood envelope on K (rank-1 O(S^2) variance bias)
         mean_sigma = torch.tensor(0.0, device=x.device)
+        attn_bias: Optional[torch.Tensor] = None
         if self.use_gaussian:
-            sigma = self.cfg.sigma_max * torch.sigmoid(self.k_log_sigma(h))
-            sigma = sigma.view(B, S, H, Dh).transpose(1, 2)  # [B, H, S, Dh]
-            mean_sigma = sigma.mean()
+            sigma = self.cfg.sigma_max * torch.sigmoid(self.k_log_sigma(h))  # [B, S, H]
+            sigma = sigma.transpose(1, 2).unsqueeze(-1)  # [B, H, S, 1]
+            mean_sigma = sigma.detach().mean()
             k_eff = k + sigma * torch.randn_like(k) if self.training else k
-            # Exact expected Gaussian overlap score: q^T k - 0.5 * gamma * (q^2)^T (sigma^2) / sqrt(Dh)
-            logits = torch.matmul(q, k_eff.transpose(-2, -1)) / math.sqrt(Dh)
+            # Exact rank-1 isotropic Gaussian overlap penalty: -0.5 * gw * ||q_m||^2 * sigma_n^2 / sqrt(Dh)
             gw = F.softplus(self.gauss_weight)
-            var_penalty = torch.matmul(q * q, (sigma * sigma).transpose(-2, -1)) / math.sqrt(Dh)
-            logits = logits - 0.5 * gw * var_penalty
+            q_norm_sq = (q * q).sum(dim=-1, keepdim=True)               # [B, H, S, 1]
+            sigma_sq = (sigma * sigma).transpose(-2, -1)                # [B, H, 1, S]
+            attn_bias = (-0.5 * gw / math.sqrt(Dh)) * (q_norm_sq * sigma_sq)
         else:
-            logits = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(Dh)
+            k_eff = k
 
         if attention_mask is not None:
-            mask = (attention_mask[:, None, None, :] == 0)
-            logits = logits.masked_fill(mask, -1e4)
-
-        attn = F.softmax(logits, dim=-1)
-        attn = self.attn_drop(attn)
-
-        # Standard convex value aggregation
-        v_conv = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, S, D)
-
-        # 3. Larger-plane directional difference transport (prevents convex collapse)
-        chordal_energy = torch.tensor(0.0, device=x.device)
-        if self.use_planar_pentachoron:
-            if self.transport_mode in ("tangent_chordal", "full_chordal"):
-                # Per-head O(S * D_plane) unit-sphere differential decomposition:
-                #   v_hat = normalize(W_lift(h)) in S^{Dh_plane - 1}
-                #   u_bar = sum_n attn_{mn} * v_hat_n              [B, H, S, Dh_plane]
-                #   delta_tan = u_bar - <u_bar, v_hat> * v_hat     (orthogonal rotation, amp sin(theta))
-                #   delta_opp = -(1 - <u_bar, v_hat>) * v_hat      (antipodal opposition, amp 1-cos(theta))
-                #   delta_chord = delta_tan + delta_opp = u_bar - v_hat  (full chordal, amp 2*sin(theta/2))
-                v_plane = self.v_lift(h).view(B, S, H, self.plane_head_dim).transpose(1, 2)
-                v_hat = F.normalize(v_plane, dim=-1, eps=1e-5)
-                u_bar = torch.matmul(attn, v_hat)
-                radial_dot = (u_bar * v_hat).sum(dim=-1, keepdim=True)
-                delta_tan = u_bar - radial_dot * v_hat
-                delta_opp = -(1.0 - radial_dot) * v_hat
-                chordal_energy = (1.0 - radial_dot).mean()
-
-                tan_flat = delta_tan.transpose(1, 2).contiguous().view(B, S, -1)
-                opp_flat = delta_opp.transpose(1, 2).contiguous().view(B, S, -1)
-
-                base_dir = (tan_flat + opp_flat) if self.transport_mode == "full_chordal" else tan_flat
-                v_base = torch.tanh(self.diff_gate) * self.diff_down(base_dir)
-                if self.use_aleph_signaling and self.aleph_dispatch_enabled and w_aleph is not None:
-                    # Signed Aleph behavioral signaling directly modulates tangent vs antipodal
-                    # opposition channels per token at exact capacity parity (+0.25% params):
-                    # bit-exact 0.0 at init when aleph_signal_scales == 0.
-                    s0 = torch.tanh(self.aleph_signal_scales[0])
-                    s1 = torch.tanh(self.aleph_signal_scales[1])
-                    aleph_dir = (w_aleph[..., 0:1] * s0) * tan_flat
-                    if self.transport_mode == "full_chordal":
-                        aleph_dir = aleph_dir + (w_aleph[..., 1:2] * s1) * opp_flat
-                    v_out = v_conv + v_base + self.diff_down(aleph_dir)
-                else:
-                    v_out = v_conv + v_base
+            pad_mask = (attention_mask[:, None, None, :] == 0)
+            if attn_bias is not None:
+                attn_bias = attn_bias.masked_fill(pad_mask, -1e4)
             else:
-                v_plane = self.v_lift(h)  # [B, S, D_plane]
-                a_mean = attn.mean(dim=1)  # [B, S, S]
-                # Pairwise directional differences on the larger plane (O(S^2 * D_plane))
-                diff = v_plane.unsqueeze(1) - v_plane.unsqueeze(2)
-                unit_diff = diff / (diff.norm(dim=-1, keepdim=True) + 1e-5)
-                dir_transport = torch.einsum("bij,bijd->bid", a_mean, unit_diff)
-                v_out = v_conv + torch.tanh(self.diff_gate) * self.diff_down(dir_transport)
+                attn_bias = torch.zeros((B, 1, 1, S), device=x.device, dtype=q.dtype).masked_fill(pad_mask, -1e4)
+
+        # 3. Fused SDPA + Larger-plane directional difference transport
+        # Gaussian key perturbation already regularizes attention; skip redundant SxS Bernoulli mask.
+        chordal_energy = torch.tensor(0.0, device=x.device)
+        use_fast_sdpa = (not self.use_planar_pentachoron) or (
+            self.transport_mode in ("tangent_chordal", "full_chordal")
+        )
+
+        if use_fast_sdpa:
+            if self.use_planar_pentachoron:
+                # Fuse attn @ v and attn @ v_hat into ONE C++ scaled_dot_product_attention pass!
+                v_plane = v_plane_flat.view(B, S, H, self.plane_head_dim).transpose(1, 2)
+                v_hat = F.normalize(v_plane, dim=-1, eps=1e-5)
+                v_cat = torch.cat([v, v_hat], dim=-1)  # [B, H, S, Dh + Dh_plane]
+                out_cat = F.scaled_dot_product_attention(
+                    q, k_eff, v_cat, attn_mask=attn_bias, dropout_p=0.0
+                )
+                v_conv_h, u_bar = out_cat.split([Dh, self.plane_head_dim], dim=-1)
+                v_conv = v_conv_h.transpose(1, 2).contiguous().view(B, S, D)
+
+                if self.transport_mode == "full_chordal" and not self.use_aleph_signaling:
+                    # Exact algebraic identity: delta_tan + delta_opp == u_bar - v_hat
+                    # (amplitude 2*sin(theta/2), monotonic across [0, pi], zero extra ops!)
+                    delta_chord = (u_bar - v_hat).transpose(1, 2).contiguous().view(B, S, -1)
+                    v_out = v_conv + torch.tanh(self.diff_gate) * self.diff_down(delta_chord)
+                    if not self.training:
+                        with torch.no_grad():
+                            chordal_energy = (1.0 - (u_bar * v_hat).sum(dim=-1)).mean()
+                else:
+                    radial_dot = (u_bar * v_hat).sum(dim=-1, keepdim=True)
+                    delta_tan = u_bar - radial_dot * v_hat
+                    delta_opp = -(1.0 - radial_dot) * v_hat
+                    if not self.training:
+                        chordal_energy = (1.0 - radial_dot).detach().mean()
+
+                    tan_flat = delta_tan.transpose(1, 2).contiguous().view(B, S, -1)
+                    opp_flat = delta_opp.transpose(1, 2).contiguous().view(B, S, -1)
+                    base_dir = (tan_flat + opp_flat) if self.transport_mode == "full_chordal" else tan_flat
+                    v_base = torch.tanh(self.diff_gate) * self.diff_down(base_dir)
+
+                    if self.use_aleph_signaling and self.aleph_dispatch_enabled and w_aleph is not None:
+                        s0 = torch.tanh(self.aleph_signal_scales[0])
+                        s1 = torch.tanh(self.aleph_signal_scales[1])
+                        aleph_dir = (w_aleph[..., 0:1] * s0) * tan_flat
+                        if self.transport_mode == "full_chordal":
+                            aleph_dir = aleph_dir + (w_aleph[..., 1:2] * s1) * opp_flat
+                        v_out = v_conv + v_base + self.diff_down(aleph_dir)
+                    else:
+                        v_out = v_conv + v_base
+            else:
+                v_conv_h = F.scaled_dot_product_attention(
+                    q, k_eff, v, attn_mask=attn_bias, dropout_p=0.0
+                )
+                v_out = v_conv_h.transpose(1, 2).contiguous().view(B, S, D)
         else:
-            v_out = v_conv
+            # Explicit 4D pairwise reference path (transport_mode == "pairwise_4d")
+            logits = torch.matmul(q, k_eff.transpose(-2, -1)) / math.sqrt(Dh)
+            if attn_bias is not None:
+                logits = logits + attn_bias
+            attn = self.attn_drop(F.softmax(logits, dim=-1))
+            v_conv = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, S, D)
+            v_plane = v_plane_flat  # [B, S, D_plane]
+            a_mean = attn.mean(dim=1)  # [B, S, S]
+            diff = v_plane.unsqueeze(1) - v_plane.unsqueeze(2)
+            unit_diff = diff / (diff.norm(dim=-1, keepdim=True) + 1e-5)
+            dir_transport = torch.einsum("bij,bijd->bid", a_mean, unit_diff)
+            v_out = v_conv + torch.tanh(self.diff_gate) * self.diff_down(dir_transport)
 
         x = x + self.out_proj(v_out)
 
@@ -676,10 +724,8 @@ class CaterpillarPentachoronSegment(nn.Module):
             if self.use_aleph_signaling and self.aleph_dispatch_enabled and w_aleph is not None:
                 x = x + (w_aleph[..., 2:3] * torch.tanh(self.aleph_signal_scales[2])) * p_proj
 
-            # Exact 4-simplex Cayley-Menger / Gram volume across valid tokens
-            p_flat_batch = pentachoron.reshape(B * S, 5, p_dim)
-            vols, _ = _stable_simplex_volume(p_flat_batch)
-            vols = vols.view(B, S)
+            # Exact 4-simplex Gram volume in fp32 (unit-shell well-conditioned)
+            vols = self._fast_pentachoron_volume(pentachoron)
             if attention_mask is not None:
                 m_f = attention_mask.float()
                 volume = (vols * m_f).sum() / m_f.sum().clamp_min(1.0)
@@ -694,7 +740,6 @@ class CaterpillarPentachoronSegment(nn.Module):
             "volume": volume,
             "mean_sigma": mean_sigma,
             "chordal_energy": chordal_energy,
-            "attn_entropy": -(attn * (attn.clamp_min(1e-8)).log()).sum(dim=-1).mean(),
         }
         if dyn_gates is not None:
             metrics["cantor_gates"] = dyn_gates.detach().mean(dim=tuple(i for i in range(dyn_gates.dim()) if i != 1))

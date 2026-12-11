@@ -318,7 +318,9 @@ def run_scaling_stress_test(space: PrimeCantorSpace, in_dim: int = 768) -> None:
     with torch.no_grad():
         seg = m_v2.segments[0]
         h_test = torch.randn(2, 32, cfg.d_model)
-        v_plane = seg.v_lift(h_test).view(2, 32, cfg.num_heads, seg.plane_head_dim).transpose(1, 2)
+        v_plane = seg.qkv_proj(h_test)[..., 3 * cfg.d_model:].view(
+            2, 32, cfg.num_heads, seg.plane_head_dim
+        ).transpose(1, 2)
         v_hat = F.normalize(v_plane, dim=-1, eps=1e-5)
         attn_rand = F.softmax(torch.randn(2, cfg.num_heads, 32, 32), dim=-1)
         u_bar = torch.matmul(attn_rand, v_hat)

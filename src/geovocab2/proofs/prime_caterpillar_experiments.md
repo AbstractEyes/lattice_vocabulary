@@ -108,3 +108,34 @@ Run 1 surfaced two concrete geometric failure modes that directly informed Run 2
   - **`4_v3_AlephSignaled`** (+540 params / +0.05%, 1.024M): Clean **`acc=62.5%`**, Noisy **`acc=62.5%`** (only model hitting 62.5% on both), anchor drift `0.710 rad`, `53.5%` inhibitory ($w_k < 0$), `V4 = 94% -> 93% -> 92% -> 87%`.
 - **Long Suite (`S = 165`, frozen `ModernBERT-base`)**:
   - `3_v3_AlephSignaled_Long` beat `2_v3_FullChordal_Long` on both clean (`-0.036` vs `-0.067`) and noisy (`-0.096` vs `-0.211`) directional separation with `V4 = 97% -> 98% -> 98% -> 95%`.
+
+
+---
+
+## 6. Experiment 4 — Prime Rotary Caterpillar on `Qwen/Qwen3.5-0.8B` & Speed Optimizations
+
+**Script**: `src/geovocab2/proofs/prime_caterpillar_qwen35_benchmark.py`  
+**Pretrained backbone**: `Qwen/Qwen3.5-0.8B` (frozen, 24 layers, 3:1 Gated DeltaNet + Full Attention, `hidden_size=1024`, `rope_theta=10,000,000`, `partial_rotary=0.25`)
+
+### A. FullChordal Long Speedup Optimizations (`prime_caterpillar_qkv.py`)
+1. **Fused C++ SDPA**: Concatenated `v` and lifted unit-sphere `v_hat` into a single `F.scaled_dot_product_attention` call; dropped redundant $S \times S$ Bernoulli attention dropout (Gaussian key noise already regularizes attention).
+2. **Exact Full Chordal Algebraic Identity**: Simplified `delta_tan + delta_opp` to `u_bar - v_hat` on non-Aleph full-chordal paths.
+3. **Rank-1 Isotropic Gaussian Variance Bias**: Replaced diagonal `[B, H, S, Dh]` `k_log_sigma` + 2nd full `QK^T` matmul with per-head isotropic radius $\sigma_{b,h,n}$ (`-0.5 * gw * ||q_m||^2 * sigma_n^2 / sqrt(Dh)`).
+4. **Fused `qkv_proj` GEMM**: Merged `q_proj`, `k_proj`, `v_proj`, and `v_lift` into one projection.
+5. **Fast fp32 $4 \times 4$ Gram Volume + Cached Prime Phases + AVX2 fp32 Trig**: Matches `_stable_simplex_volume` to `1.3e-7`, preserves bit-exact Aleph null-path (`0.0e+00`).
+
+| Workload (Fwd + Bwd) | Before | After | Speedup | Ratio vs `StdRoPE` |
+|---|---:|---:|---:|---:|
+| `B=24, S=155` | `1,263.6 ms` | **`731.9 ms`** | **`1.73×`** | `1.88×` |
+| `B=2, S=512` | `647.2 ms` | **`346.3 ms`** | **`1.87×`** | `2.15×` |
+| Qwen 3.5 Long (40 steps, `S=155`) | `42.25 s` | **`32.99 s`** | **`1.28×`** | `1.78×` |
+
+### B. Qwen 3.5 0.8B Results (Optimized Prime Rotary Form)
+- **Short Suite (`S = 13`, raw Qwen `dir_sep = +0.129`, `token_div = 0.5265`)**:
+  - `1_StdRoPE_Baseline` (`662k`, `5.63s`): `75.0%` acc | `dir_sep = +0.648 / +0.627` | `tok_fid = 0.709 / 0.705` | `div = 0.267`.
+  - **`2_PrimeRoPE_DynGate+Gauss`** (`668k`, `7.67s`): `75.0%` acc | **`dir_sep = +0.721 / +0.708`** | `tok_fid = 0.709 / 0.704` | `div = 0.259`.
+  - **`3_PrimeCaterpillar_FullChordal`** (`992k`, `11.23s`): `75.0%` acc | `dir_sep = +0.655 / +0.637` | **`tok_fid = 0.716 / 0.712`** | **`div = 0.302`** | `V4 = 98% -> 97% -> 97% -> 98%`.
+- **Long Suite (`S = 155`, raw Qwen `dir_sep = +0.213`, `token_div = 0.6157`)**:
+  - `1_StdRoPE_Long` (`18.51s`): `dir_sep = +0.258 / +0.114` | `tok_fid = 0.665 / 0.662` | `div = 0.491`.
+  - `2_PrimeRoPE_DynGate+Gauss_Long` (`22.52s`): `dir_sep = +0.060 / -0.096` | `tok_fid = 0.671 / 0.667` | `div = 0.661`.
+  - **`3_PrimeCaterpillar_FullChordal_Long`** (`32.99s`): **`dir_sep = +0.329 / +0.268`** (2.35× `StdRoPE` under 45% relative Gaussian noise) | **`tok_fid = 0.675 / 0.672`** | **`div = 0.619`** | **`V4 = 99% -> 99% -> 97% -> 98%`**. Dynamic Cantor gates opened from `short g = 0.2275` to `long g = 0.2981`.
